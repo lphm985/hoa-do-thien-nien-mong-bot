@@ -11,6 +11,7 @@ export type ShopItemPricing = {
   code: string;
   name: string;
   rarity: string;
+  baseKg: number;
   baseBuyPrice: number;
   baseSellPrice: number;
   canBuy: boolean;
@@ -56,7 +57,7 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
     supabase
       .from("discord_items")
       .select(
-        "code, name, rarity, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
+        "code, name, rarity, base_kg, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
       )
       .eq("is_active", true),
   ]);
@@ -94,6 +95,7 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
         code: String(row.code),
         name: String(row.name),
         rarity: String(row.rarity ?? "Thường"),
+        baseKg: Math.max(0, Number(row.base_kg ?? 0)),
         baseBuyPrice,
         baseSellPrice,
         canBuy,
@@ -108,7 +110,6 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
       })
     );
 
-  // Chọn ngẫu nhiên randomItemCount món ổn định trong suốt cycleId hiện tại
   const shuffled = [...tradableItems].sort((a, b) => {
     const ka = crypto
       .createHash("sha256")
@@ -149,6 +150,7 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
       code: it.code,
       name: it.name,
       rarity: it.rarity,
+      baseKg: it.baseKg,
       baseBuyPrice: it.baseBuyPrice,
       baseSellPrice: it.baseSellPrice,
       canBuy: it.canBuy,
