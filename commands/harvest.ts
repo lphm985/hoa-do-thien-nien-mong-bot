@@ -14,6 +14,7 @@ type CropHarvestEntry = {
   item_code: string;
   weight_kg: number;
   base_kg: number;
+  display_id?: string;
   quantity: number;
 };
 
@@ -93,7 +94,6 @@ export async function execute(message: Message): Promise<void> {
   const rewardLines: string[] = [];
   const weightedCodes = new Set(cropHarvests.map((c) => c.item_code));
 
-  // Hiển thị chi tiết từng cây có cân nặng
   for (const crop of cropHarvests) {
     const itemDef = await getItemByCode(crop.item_code);
     const formatted = formatItemName(
@@ -103,12 +103,12 @@ export async function execute(message: Message): Promise<void> {
     const ratio =
       crop.base_kg > 0 ? (crop.weight_kg / crop.base_kg).toFixed(2) : "1.00";
     const bigTag = Number(ratio) >= 1.5 ? " 🔥" : "";
+    const idTag = crop.display_id ? ` • \`#${crop.display_id}\`` : "";
     rewardLines.push(
-      `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}`
+      `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}${idTag}`
     );
   }
 
-  // Hiển thị các vật phẩm thường không có kg (nếu có)
   for (const [itemCode, qty] of Object.entries(rewards)) {
     if (weightedCodes.has(itemCode)) continue;
     const itemDef = await getItemByCode(itemCode);
