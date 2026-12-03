@@ -6,6 +6,7 @@ export type ItemDefinition = {
   rarity: string;
   dropRate: number;
   description: string;
+  baseKg: number;
 };
 
 type DiscordItemRow = {
@@ -15,22 +16,25 @@ type DiscordItemRow = {
   drop_rate: number;
   description: string;
   is_active: boolean;
+  base_kg: number | null;
 };
 
 const RARITY_DOT_MAP: Record<string, string> = {
-  "thường": "⚪",        // Trắng
-  "hiếm": "🟢",          // Xanh lá
-  "tinh anh": "🔵",      // Xanh dương
-  "sử thi": "🟣",        // Tím
-  "truyền thuyết": "🟡", // Vàng
+  "thường": "⚪",
+  "hiếm": "🟢",
+  "quý": "🔵",
+  "tinh anh": "🔵",
+  "sử thi": "🟣",
+  "truyền thuyết": "🟡",
 };
 
 const RARITY_EMBED_COLOR_MAP: Record<string, number> = {
-  "thường": 0xe2e8f0,        // Trắng
-  "hiếm": 0x22c55e,          // Xanh lá
-  "tinh anh": 0x3b82f6,      // Xanh dương
-  "sử thi": 0xa855f7,        // Tím
-  "truyền thuyết": 0xf59e0b, // Vàng
+  "thường": 0xe2e8f0,
+  "hiếm": 0x22c55e,
+  "quý": 0x3b82f6,
+  "tinh anh": 0x3b82f6,
+  "sử thi": 0xa855f7,
+  "truyền thuyết": 0xf59e0b,
 };
 
 export function formatItemName(name: string, rarity?: string | null): string {
@@ -44,7 +48,16 @@ export function getRarityEmbedColor(rarity?: string | null): number {
   return RARITY_EMBED_COLOR_MAP[key] ?? 0x38bdf8;
 }
 
-// Hàm tương thích ngược để các lệnh khác nếu còn gọi tên cũ không bị lỗi
+export function calcWeightedPrice(
+  baseSellPrice: number,
+  actualKg: number,
+  baseKg: number
+): number {
+  if (baseSellPrice <= 0) return 0;
+  if (baseKg <= 0 || actualKg <= 0) return baseSellPrice;
+  return Math.max(1, Math.round(baseSellPrice * (actualKg / baseKg)));
+}
+
 export function colorizeItemName(name: string, rarity?: string | null): string {
   return formatItemName(name, rarity);
 }
@@ -53,7 +66,7 @@ export function wrapAnsiBlock(lines: string[]): string {
   return lines.join("\n");
 }
 
-const CACHE_TTL_MS = 30_000; // Làm mới danh sách vật phẩm sau mỗi 30 giây
+const CACHE_TTL_MS = 30_000;
 let cachedItems: ItemDefinition[] = [];
 let lastFetchedAt = 0;
 
@@ -67,7 +80,7 @@ export async function getActiveItems(
 
   const { data, error } = await supabase
     .from("discord_items")
-    .select("code, name, rarity, drop_rate, description, is_active")
+    .select("code, name, rarity, drop_rate, description, is_active, base_kg")
     .eq("is_active", true);
 
   if (error) {
@@ -82,6 +95,7 @@ export async function getActiveItems(
     rarity: row.rarity,
     dropRate: Number(row.drop_rate ?? 0),
     description: row.description ?? "",
+    baseKg: Number(row.base_kg ?? 0),
   }));
   lastFetchedAt = now;
 
@@ -120,11 +134,8 @@ export async function findItemByCodeOrName(
   const items = await getActiveItems();
 
   return (
-    // 1. Khớp chính xác mã (code)
     items.find((item) => normalizeText(item.code) === cleaned) ??
-    // 2. Khớp chính xác tên (đã cắt khoảng trắng thừa 2 đầu)
     items.find((item) => normalizeText(item.name) === cleaned) ??
-    // 3. Khớp tên không dấu (phòng trường hợp gõ thiếu/sai kiểu dấu trên điện thoại)
     items.find((item) => removeAccents(item.name) === noAccentQuery)
   );
 }
