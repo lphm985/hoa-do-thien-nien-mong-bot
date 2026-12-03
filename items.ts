@@ -44,23 +44,22 @@ export function getRarityEmbedColor(rarity?: string | null): number {
   return RARITY_EMBED_COLOR_MAP[key] ?? 0x38bdf8;
 }
 
-
+// Hàm tương thích ngược để các lệnh khác nếu còn gọi tên cũ không bị lỗi
 export function colorizeItemName(name: string, rarity?: string | null): string {
-  const key = (rarity ?? "thường").trim().toLowerCase();
-  const colorCode = RARITY_ANSI_MAP[key] ?? "\u001b[1;37m";
-  return `${colorCode}${name}${ANSI_RESET}`;
+  return formatItemName(name, rarity);
 }
 
 export function wrapAnsiBlock(lines: string[]): string {
-  return ["```ansi", ...lines, "```"].join("\n");
+  return lines.join("\n");
 }
-
 
 const CACHE_TTL_MS = 30_000; // Làm mới danh sách vật phẩm sau mỗi 30 giây
 let cachedItems: ItemDefinition[] = [];
 let lastFetchedAt = 0;
 
-export async function getActiveItems(forceRefresh = false): Promise<ItemDefinition[]> {
+export async function getActiveItems(
+  forceRefresh = false
+): Promise<ItemDefinition[]> {
   const now = Date.now();
   if (!forceRefresh && cachedItems.length > 0 && now - lastFetchedAt < CACHE_TTL_MS) {
     return cachedItems;
@@ -89,7 +88,9 @@ export async function getActiveItems(forceRefresh = false): Promise<ItemDefiniti
   return cachedItems;
 }
 
-export async function getItemByCode(code: string): Promise<ItemDefinition | undefined> {
+export async function getItemByCode(
+  code: string
+): Promise<ItemDefinition | undefined> {
   const items = await getActiveItems();
   return items.find((item) => item.code === code);
 }
