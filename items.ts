@@ -22,7 +22,6 @@ type DiscordItemRow = {
 const RARITY_DOT_MAP: Record<string, string> = {
   "thường": "⚪",
   "hiếm": "🟢",
-  "quý": "🔵",
   "tinh anh": "🔵",
   "sử thi": "🟣",
   "truyền thuyết": "🟡",
@@ -31,7 +30,6 @@ const RARITY_DOT_MAP: Record<string, string> = {
 const RARITY_EMBED_COLOR_MAP: Record<string, number> = {
   "thường": 0xe2e8f0,
   "hiếm": 0x22c55e,
-  "quý": 0x3b82f6,
   "tinh anh": 0x3b82f6,
   "sử thi": 0xa855f7,
   "truyền thuyết": 0xf59e0b,
