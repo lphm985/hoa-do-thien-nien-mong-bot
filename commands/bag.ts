@@ -28,6 +28,22 @@ type CropRecipeInfo = {
   grow_seconds: number;
 };
 
+const RARITY_DOT_MAP: Record<string, string> = {
+  "thường": "⚪",
+  "hiếm": "🟢",
+  "quý": "🔵",
+  "tinh anh": "🔵",
+  "sử thi": "🟣",
+  "truyền thuyết": "🟡",
+};
+
+function formatBagRow(name: string, rarity: string | undefined, qty: number): string {
+  const key = (rarity ?? "thường").trim().toLowerCase();
+  const dot = RARITY_DOT_MAP[key] ?? "⚪";
+  // Đặt số lượng ngay sau chấm màu để thẳng hàng và không bao giờ rớt dòng lẻ
+  return `${dot} \`x${qty}\` **${name}**`;
+}
+
 export async function execute(message: Message): Promise<void> {
   const rawArgs = message.content
     .trim()
@@ -88,8 +104,7 @@ export async function execute(message: Message): Promise<void> {
 
     const detailEmbed = new EmbedBuilder()
       .setColor(getRarityEmbedColor(itemDef.rarity))
-      .setTitle(`Chi Tiết Vật Phẩm`)
-      .setThumbnail(ownerUser.displayAvatarURL({ size: 256 }))
+      .setTitle("Chi Tiết Vật Phẩm")
       .setDescription(
         `${formatItemName(itemDef.name, itemDef.rarity)}\n` +
           (itemDef.description
@@ -163,8 +178,10 @@ export async function execute(message: Message): Promise<void> {
 
   const embed = new EmbedBuilder()
     .setColor(0x38bdf8)
-    .setTitle(`Kho Đồ — ${displayName}`)
-    .setThumbnail(targetUser.displayAvatarURL({ size: 256 }))
+    .setAuthor({
+      name: `Kho Đồ — ${displayName}`,
+      iconURL: targetUser.displayAvatarURL({ size: 128 }),
+    })
     .setFooter({
       text: "Xem chi tiết món: !bag info <tên vật phẩm>",
       iconURL: message.client.user?.displayAvatarURL(),
@@ -181,7 +198,7 @@ export async function execute(message: Message): Promise<void> {
         const def = await getItemByCode(row.item_code);
         const name = def ? def.name : row.item_code;
         const rarity = def ? def.rarity : "Thường";
-        return `${formatItemName(name, rarity)} — **x${row.quantity}**`;
+        return formatBagRow(name, rarity, row.quantity);
       })
     );
 
