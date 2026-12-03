@@ -1,5 +1,7 @@
 import {
   ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   ComponentType,
   EmbedBuilder,
   StringSelectMenuBuilder,
@@ -17,9 +19,9 @@ import { supabase } from "../supabase.js";
 export const commandInfo: CommandMeta = {
   name: "showcase",
   aliases: ["trungbay", "tb"],
-  command: "!showcase [ID_6_số | gỡ <ID_6_số> | @user]",
+  command: "!showcase [ID_6_số | gỡ <ID_6_số> | expand | @user]",
   description:
-    "Trưng bày cây/vật phẩm xịn bằng ID 6 số (khóa bán, hiện ở !stats) hoặc gỡ trưng bày.",
+    "Trưng bày cây/vật phẩm xịn bằng ID 6 số (khóa bán, hiện ở !stats), gỡ trưng bày hoặc mở thêm ô.",
 };
 
 type ShowcaseRow = {
@@ -43,6 +45,18 @@ type NormalBagRow = {
   item_code: string;
   quantity: number;
 };
+
+export async function getUserMaxShowcaseSlots(
+  discordId: string
+): Promise<number> {
+  const { data } = await supabase
+    .from("discord_pray_stats")
+    .select("max_showcase_slots")
+    .eq("discord_id", discordId)
+    .maybeSingle();
+
+  return Math.max(10, Number(data?.max_showcase_slots ?? 10));
+}
 
 export async function buildShowcaseLines(discordId: string): Promise<string[]> {
   const [{ data: rowsData }, shopSnapshot] = await Promise.all([
@@ -89,8 +103,61 @@ export async function execute(message: Message): Promise<void> {
     .replace(/^!(showcase|trungbay|tb)\b/i, "")
     .trim();
 
-  // 1. Gỡ trưng bày: !showcase gỡ <ID> | !showcase remove <ID> | !showcase go <ID>
-  const removeMatch = rawArgs.match(/^(?:gỡ|go|remove|del|xoa|xóa)\s+#?(\d{6})$/i);
+  // 0. Mở khóa thêm ô Tủ Trưng Bày: !showcase expand
+  if (/^(expand|morong|mở rộng)$/i.test(rawArgs)) {
+    const { data, error } = await supabase.rpc("expand_showcase_slot", {
+      p_discord_id: message.author.id,
+    });
+
+    if (error) {
+      console.error("Lỗi expand_showcase_slot:", error);
+      await message.reply("Có lỗi khi mở khóa ô trưng bày, thử lại sau nhé.");
+      return;
+    }
+
+    const res = data as {
+      ok?: boolean;
+      reason?: string;
+      cost?: number;
+      current_points?: number;
+      max_slots?: number;
+      new_max_slots?: number;
+      cost_paid?: number;
+      remaining_points?: number;
+      next_cost?: number | null;
+    } | null;
+
+    if (!res?.ok) {
+      if (res?.reason === "max_reached") {
+        await message.reply(
+          `Tủ Trưng Bày của bạn đã đạt tối đa **${res.max_slots}** ô rồi!`
+        );
+        return;
+      }
+      if (res?.reason === "not_enough_points") {
+        await message.reply(
+          `Không đủ điểm để mở thêm ô trưng bày (cần **${res.cost}** điểm, bạn hiện có **${res.current_points}** điểm).`
+        );
+        return;
+      }
+      await message.reply("Không thể mở khóa ô trưng bày lúc này.");
+      return;
+    }
+
+    const nextStr = res.next_cost
+      ? ` • Ô tiếp theo: **${res.next_cost}** điểm`
+      : " • Đã đạt giới hạn tối đa!";
+    await message.reply(
+      `🏛️ Mở khóa thành công ô Tủ Trưng Bày thứ **${res.new_max_slots}** (đã trừ **${res.cost_paid}** điểm)!\n` +
+        `Điểm còn lại: **${res.remaining_points}**${nextStr}`
+    );
+    return;
+  }
+
+  // 1. Gỡ trưng bày: !showcase gỡ <ID>
+  const removeMatch = rawArgs.match(
+    /^(?:gỡ|go|remove|del|xoa|xóa)\s+#?(\d{6})$/i
+  );
   if (removeMatch) {
     const targetId = removeMatch[1];
     const { data, error } = await supabase.rpc("showcase_remove_by_id", {
@@ -137,8 +204,10 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 2. Thêm trưng bày nhanh bằng ID 6 số: !showcase 482910 hoặc !showcase add 482910
-  const addMatch = rawArgs.match(/^(?:(?:add|cat|cất)\s+)?#?(\d{6})(?:\s+(\d+))?$/i);
+  // 2. Thêm trưng bày nhanh bằng ID 6 số: !showcase 482910
+  const addMatch = rawArgs.match(
+    /^(?:(?:add|cat|cất)\s+)?#?(\d{6})(?:\s+(\d+))?$/i
+  );
   if (addMatch) {
     const targetId = addMatch[1];
     const qty = addMatch[2]
@@ -160,6 +229,7 @@ export async function execute(message: Message): Promise<void> {
     const res = data as {
       ok?: boolean;
       reason?: string;
+      max_slots?: number;
       current_qty?: number;
       display_id?: string;
       item_code?: string;
@@ -170,7 +240,7 @@ export async function execute(message: Message): Promise<void> {
     if (!res?.ok) {
       if (res?.reason === "showcase_full") {
         await message.reply(
-          "Tủ Trưng Bày đã đầy tối đa **10** ô! Hãy gỡ bớt bằng `!showcase gỡ <ID_6_số>` trước nhé."
+          `Tủ Trưng Bày đã đầy **${res.max_slots ?? 10}** ô! Dùng \`!showcase expand\` để mở khóa thêm ô hoặc \`!showcase gỡ <ID>\` để gỡ bớt.`
         );
         return;
       }
@@ -208,12 +278,15 @@ export async function execute(message: Message): Promise<void> {
   if (mentionedUser && mentionedUser.id !== message.author.id) {
     const member = message.guild?.members.cache.get(mentionedUser.id);
     const displayName = member?.displayName ?? mentionedUser.displayName;
-    const lines = await buildShowcaseLines(mentionedUser.id);
+    const [lines, maxSlots] = await Promise.all([
+      buildShowcaseLines(mentionedUser.id),
+      getUserMaxShowcaseSlots(mentionedUser.id),
+    ]);
 
     const embed = new EmbedBuilder()
       .setColor(0xf59e0b)
       .setAuthor({
-        name: `Tủ Trưng Bày — ${displayName}`,
+        name: `Tủ Trưng Bày — ${displayName} (${lines.length}/${maxSlots})`,
         iconURL: mentionedUser.displayAvatarURL({ size: 128 }),
       })
       .setDescription(
@@ -227,22 +300,29 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 4. Mở giao diện Tủ Trưng Bày của bản thân kèm Menu chọn nhanh
-  const [showcaseLines, { data: cropsData }, { data: itemsData }] =
-    await Promise.all([
-      buildShowcaseLines(message.author.id),
-      supabase
-        .from("discord_user_crops")
-        .select("display_id, item_code, weight_kg, mutation, quantity")
-        .eq("discord_id", message.author.id)
-        .gt("quantity", 0)
-        .order("weight_kg", { ascending: false }),
-      supabase
-        .from("discord_user_items")
-        .select("display_id, item_code, quantity")
-        .eq("discord_id", message.author.id)
-        .gt("quantity", 0),
-    ]);
+  // 4. Mở giao diện Tủ Trưng Bày của bản thân
+  const [
+    showcaseLines,
+    maxSlots,
+    { data: cropsData },
+    { data: itemsData },
+    { data: sinkCfg },
+  ] = await Promise.all([
+    buildShowcaseLines(message.author.id),
+    getUserMaxShowcaseSlots(message.author.id),
+    supabase
+      .from("discord_user_crops")
+      .select("display_id, item_code, weight_kg, mutation, quantity")
+      .eq("discord_id", message.author.id)
+      .gt("quantity", 0)
+      .order("weight_kg", { ascending: false }),
+    supabase
+      .from("discord_user_items")
+      .select("display_id, item_code, quantity")
+      .eq("discord_id", message.author.id)
+      .gt("quantity", 0),
+    supabase.from("discord_sink_config").select("*").eq("id", 1).maybeSingle(),
+  ]);
 
   const member = message.guild?.members.cache.get(message.author.id);
   const displayName = member?.displayName ?? message.author.displayName;
@@ -250,7 +330,7 @@ export async function execute(message: Message): Promise<void> {
   const embed = new EmbedBuilder()
     .setColor(0xf59e0b)
     .setAuthor({
-      name: `Tủ Trưng Bày — ${displayName} (${showcaseLines.length}/10)`,
+      name: `Tủ Trưng Bày — ${displayName} (${showcaseLines.length}/${maxSlots})`,
       iconURL: message.author.displayAvatarURL({ size: 128 }),
     })
     .setDescription(
@@ -259,17 +339,22 @@ export async function execute(message: Message): Promise<void> {
         : "*Tủ trưng bày đang trống. Nhập `!showcase <ID_6_số>` hoặc chọn ở menu bên dưới để cất cây xịn vào trưng bày!*"
     )
     .setFooter({
-      text: "Cất nhanh: !showcase <ID_6_số> • Gỡ: !showcase gỡ <ID_6_số>",
+      text: "Cất: !showcase <ID> • Gỡ: !showcase gỡ <ID> • Mở thêm ô: !showcase expand",
       iconURL: message.client.user?.displayAvatarURL(),
     })
     .setTimestamp();
 
-  const components: ActionRowBuilder<StringSelectMenuBuilder>[] = [];
+  const components: ActionRowBuilder<
+    StringSelectMenuBuilder | ButtonBuilder
+  >[] = [];
 
-  // Menu 1: Chọn từ kho để đưa vào trưng bày
   const bagCrops = (cropsData ?? []) as CropBagRow[];
   const bagItems = (itemsData ?? []) as NormalBagRow[];
-  const addOptions: Array<{ label: string; description: string; value: string }> = [];
+  const addOptions: Array<{
+    label: string;
+    description: string;
+    value: string;
+  }> = [];
 
   for (const c of bagCrops) {
     if (!c.display_id || addOptions.length >= 25) continue;
@@ -291,7 +376,7 @@ export async function execute(message: Message): Promise<void> {
     });
   }
 
-  if (addOptions.length > 0 && showcaseLines.length < 10) {
+  if (addOptions.length > 0 && showcaseLines.length < maxSlots) {
     components.push(
       new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
         new StringSelectMenuBuilder()
@@ -302,7 +387,6 @@ export async function execute(message: Message): Promise<void> {
     );
   }
 
-  // Menu 2: Chọn để gỡ khỏi tủ trưng bày
   const { data: scRaw } = await supabase
     .from("discord_user_showcase")
     .select("display_id, item_code, weight_kg, quantity")
@@ -333,6 +417,24 @@ export async function execute(message: Message): Promise<void> {
     );
   }
 
+  const hardMax = Number(sinkCfg?.showcase_max_slots ?? 25);
+  if (maxSlots < hardMax) {
+    const baseCost = Number(sinkCfg?.showcase_base_cost ?? 2000);
+    const mult = Number(sinkCfg?.showcase_multiplier ?? 2.0);
+    const freeSlots = Number(sinkCfg?.showcase_free_slots ?? 10);
+    const step = Math.max(0, maxSlots - freeSlots);
+    const nextCost = Math.max(1, Math.round(baseCost * Math.pow(mult, step)));
+
+    components.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`sc_expand_${message.id}`)
+          .setLabel(`🔓 Mở thêm ô #${maxSlots + 1} (${nextCost}đ)`)
+          .setStyle(ButtonStyle.Secondary)
+      )
+    );
+  }
+
   const sentMsg = await message.reply({
     embeds: [embed],
     components,
@@ -341,7 +443,6 @@ export async function execute(message: Message): Promise<void> {
   if (components.length === 0) return;
 
   const collector = sentMsg.createMessageComponentCollector({
-    componentType: ComponentType.StringSelect,
     time: 60_000,
   });
 
@@ -354,6 +455,29 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
+    if (interaction.isButton() && interaction.customId.startsWith("sc_expand_")) {
+      const { data } = await supabase.rpc("expand_showcase_slot", {
+        p_discord_id: message.author.id,
+      });
+      if (!data?.ok) {
+        await interaction.reply({
+          content:
+            data?.reason === "not_enough_points"
+              ? `Không đủ điểm (cần **${data.cost}** điểm)!`
+              : "Không thể mở thêm ô trưng bày lúc này.",
+          ephemeral: true,
+        });
+        return;
+      }
+      await interaction.update({
+        content: `🏛️ Đã mở khóa ô Tủ Trưng Bày thứ **${data.new_max_slots}** (-**${data.cost_paid}** điểm)!`,
+        components: [],
+      });
+      return;
+    }
+
+    if (!interaction.isStringSelectMenu()) return;
+
     const [mode, targetId] = interaction.values[0].split(":");
     if (mode === "add") {
       const { data } = await supabase.rpc("showcase_add_by_id", {
@@ -364,6 +488,7 @@ export async function execute(message: Message): Promise<void> {
       const res = data as {
         ok?: boolean;
         reason?: string;
+        max_slots?: number;
         item_code?: string;
         weight_kg?: number | null;
       } | null;
@@ -372,7 +497,7 @@ export async function execute(message: Message): Promise<void> {
         await interaction.update({
           content:
             res?.reason === "showcase_full"
-              ? "Tủ Trưng Bày đã đầy 10 ô!"
+              ? `Tủ Trưng Bày đã đầy **${res.max_slots ?? maxSlots}** ô! Dùng \`!showcase expand\` để mở thêm ô.`
               : "Không thể trưng bày vật phẩm này lúc này.",
           components: [],
         });
