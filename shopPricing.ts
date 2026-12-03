@@ -48,19 +48,25 @@ function applyDelta(baseValue: number, changePercent: number): number {
 }
 
 export async function getShopSnapshot(): Promise<ShopSnapshot> {
-  const [{ data: cfgRow }, { data: itemsRows }] = await Promise.all([
-    supabase
-      .from("discord_shop_config")
-      .select("cycle_seconds, random_item_count, max_change_percent")
-      .eq("id", 1)
-      .maybeSingle(),
-    supabase
-      .from("discord_items")
-      .select(
-        "code, name, rarity, base_kg, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
-      )
-      .eq("is_active", true),
-  ]);
+  const [{ data: cfgRow }, { data: itemsRows }, { data: packRows }] =
+    await Promise.all([
+      supabase
+        .from("discord_shop_config")
+        .select("cycle_seconds, random_item_count, max_change_percent")
+        .eq("id", 1)
+        .maybeSingle(),
+      supabase
+        .from("discord_items")
+        .select(
+          "code, name, rarity, base_kg, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
+        )
+        .eq("is_active", true),
+      supabase.from("discord_gacha_packs").select("pack_item_code"),
+    ]);
+
+  const packCodeSet = new Set(
+    (packRows ?? []).map((p) => String(p.pack_item_code))
+  );
 
   const config: ShopConfig = {
     cycleSeconds: Math.max(
@@ -102,7 +108,7 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
         canSell,
       };
     })
-    .filter((it) => it.canBuy || it.canSell)
+    .filter((it) => (it.canBuy || it.canSell) && !packCodeSet.has(it.code))
     .sort((a, b) =>
       a.code.localeCompare(b.code, "en", {
         numeric: true,
