@@ -185,7 +185,7 @@ export async function execute(message: Message): Promise<void> {
 
     // Không ghi số ô -> mở 1 ô kế tiếp như cũ
     if (!specArg) {
-      const { data, error } = await supabase.rpc("unlock_farm_plot", {
+      const { data, error } = await supabase.rpc("unlock_farm_plot_exponential", {
         p_discord_id: message.author.id,
         p_max_plots: MAX_PLOTS,
       });
@@ -229,7 +229,7 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    const { data, error } = await supabase.rpc("unlock_farm_plots_batch", {
+    const { data, error } = await supabase.rpc("unlock_farm_plot_exponential", {
       p_discord_id: message.author.id,
       p_target_plots: targetIndices,
       p_max_plots: MAX_PLOTS,
