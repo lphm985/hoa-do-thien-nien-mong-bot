@@ -1,10 +1,10 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import {
-  colorizeItemName,
   findItemByCodeOrName,
+  formatItemName,
   getItemByCode,
-  wrapAnsiBlock,
+  getRarityEmbedColor,
 } from "../items.js";
 import { supabase } from "../supabase.js";
 
@@ -13,7 +13,7 @@ export const commandInfo: CommandMeta = {
   aliases: ["inv"],
   command: "!bag [@user | info <tên_hoặc_mã> [@user]]",
   description:
-    "Xem bảng kho đồ (tên vật phẩm tô màu theo cấp bậc, số lượng) hoặc xem chi tiết vật phẩm qua !bag info <tên>.",
+    "Xem bảng kho đồ gọn hoặc xem chi tiết vật phẩm qua !bag info <tên>.",
 };
 
 type UserItemRow = {
@@ -86,19 +86,16 @@ export async function execute(message: Message): Promise<void> {
       .toFixed(2)
       .replace(/\.00$/, "");
 
-    const coloredTitleName = colorizeItemName(itemDef.name, itemDef.rarity);
-    const descParts = [wrapAnsiBlock([coloredTitleName])];
-    if (itemDef.description) {
-      descParts.push(`*${itemDef.description}*`);
-    } else {
-      descParts.push("*Vật phẩm chưa có mô tả chi tiết.*");
-    }
-
     const detailEmbed = new EmbedBuilder()
-      .setColor(0x38bdf8)
-      .setTitle("Chi Tiết Vật Phẩm")
+      .setColor(getRarityEmbedColor(itemDef.rarity))
+      .setTitle(`Chi Tiết Vật Phẩm`)
       .setThumbnail(ownerUser.displayAvatarURL({ size: 256 }))
-      .setDescription(descParts.join("\n"))
+      .setDescription(
+        `${formatItemName(itemDef.name, itemDef.rarity)}\n` +
+          (itemDef.description
+            ? `*${itemDef.description}*`
+            : "*Vật phẩm chưa có mô tả chi tiết.*")
+      )
       .addFields(
         {
           name: `Số lượng của ${ownerName}`,
@@ -108,11 +105,6 @@ export async function execute(message: Message): Promise<void> {
         {
           name: "Tỉ lệ rơi (!pray)",
           value: `**${dropPct}%**`,
-          inline: true,
-        },
-        {
-          name: "Mã định danh (code)",
-          value: `\`${itemDef.code}\``,
           inline: true,
         }
       )
@@ -129,14 +121,14 @@ export async function execute(message: Message): Promise<void> {
       const harvestDef = await getItemByCode(seedRecipe.harvest_item_code);
       detailEmbed.addFields({
         name: "Công thức gieo trồng",
-        value: `Gieo hạt này mất **${seedRecipe.grow_seconds}s** → thu hoạch **x${seedRecipe.harvest_quantity} ${harvestDef?.name ?? seedRecipe.harvest_item_code}**.`,
+        value: `Gieo hạt này mất **${seedRecipe.grow_seconds}s** → thu hoạch **x${seedRecipe.harvest_quantity}** ${formatItemName(harvestDef?.name ?? seedRecipe.harvest_item_code, harvestDef?.rarity)}.`,
         inline: false,
       });
     } else if (harvestRecipe) {
       const seedDef = await getItemByCode(harvestRecipe.seed_item_code);
       detailEmbed.addFields({
         name: "Nguồn gốc nông sản",
-        value: `Thu hoạch từ hạt giống **${seedDef?.name ?? harvestRecipe.seed_item_code}** (**x${harvestRecipe.harvest_quantity}**/ô, mất **${harvestRecipe.grow_seconds}s** lớn).`,
+        value: `Thu hoạch từ hạt giống ${formatItemName(seedDef?.name ?? harvestRecipe.seed_item_code, seedDef?.rarity)} (**x${harvestRecipe.harvest_quantity}**/ô, mất **${harvestRecipe.grow_seconds}s** lớn).`,
         inline: false,
       });
     }
@@ -184,17 +176,16 @@ export async function execute(message: Message): Promise<void> {
       "Kho đồ hiện đang trống. Hãy thử `!pray` để cầu cơ duyên nhận vật phẩm!"
     );
   } else {
-    const ansiLines = await Promise.all(
+    const lines = await Promise.all(
       rows.map(async (row) => {
         const def = await getItemByCode(row.item_code);
         const name = def ? def.name : row.item_code;
         const rarity = def ? def.rarity : "Thường";
-        const coloredName = colorizeItemName(name, rarity);
-        return `• ${coloredName} (${row.item_code}) — x${row.quantity}`;
+        return `${formatItemName(name, rarity)} — **x${row.quantity}**`;
       })
     );
 
-    embed.setDescription(wrapAnsiBlock(ansiLines));
+    embed.setDescription(lines.join("\n"));
   }
 
   await message.reply({ embeds: [embed] });
