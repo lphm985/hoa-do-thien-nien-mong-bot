@@ -76,6 +76,7 @@ type JsonItemInput = {
   name?: unknown;
   rarity?: unknown;
   drop_percent?: unknown;
+  base_kg?: unknown;
   description?: unknown;
   is_active?: unknown;
   buy_price?: unknown;
@@ -100,7 +101,6 @@ export function startAdminAndHealthServer(): void {
         `http://${req.headers.host ?? "localhost"}`
       );
 
-      // 1. Giữ cổng healthcheck cho UptimeRobot (GET & HEAD)
       if (
         (req.method === "GET" || req.method === "HEAD") &&
         reqUrl.pathname === "/"
@@ -114,7 +114,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 2. Lưu vật phẩm (Tab 1)
+      // 1. Lưu vật phẩm (Tab 1)
       if (req.method === "POST" && reqUrl.pathname === "/admin/save") {
         try {
           const form = await readFormBody(req);
@@ -134,6 +134,10 @@ export function startAdminAndHealthServer(): void {
             .replace(/\s+/g, " ");
           const rarity = (form.get("rarity") ?? "Thường").trim();
           const dropPercent = Number(form.get("drop_percent") ?? "0");
+          const baseKgRaw = Number(form.get("base_kg") ?? "0");
+          const baseKg = Number.isNaN(baseKgRaw)
+            ? 0
+            : Math.max(0, Math.round(baseKgRaw * 100) / 100);
           const description = (form.get("description") ?? "").trim();
           const isActive = form.get("is_active") === "on";
 
@@ -157,6 +161,7 @@ export function startAdminAndHealthServer(): void {
               name,
               rarity,
               drop_rate: dropPercent / 100,
+              base_kg: baseKg,
               description,
               is_active: isActive,
               updated_at: new Date().toISOString(),
@@ -186,7 +191,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 3. Lưu công thức trồng trọt (Tab 2)
+      // 2. Lưu công thức trồng trọt (Tab 2)
       if (req.method === "POST" && reqUrl.pathname === "/admin/save-recipe") {
         try {
           const form = await readFormBody(req);
@@ -253,7 +258,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 4. Lưu cấu hình biến động Shop (Tab 3)
+      // 3. Lưu cấu hình biến động Shop (Tab 3)
       if (
         req.method === "POST" &&
         reqUrl.pathname === "/admin/save-shop-config"
@@ -313,7 +318,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 5. Lưu giá gốc mua/bán & công tắc bật/tắt mua/bán riêng biệt (Tab 3)
+      // 4. Lưu giá gốc Mua/Bán & công tắc (Tab 3)
       if (
         req.method === "POST" &&
         reqUrl.pathname === "/admin/save-base-price"
@@ -387,7 +392,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 6. Nhập hàng loạt từ JSON (Tab 4)
+      // 5. Nhập hàng loạt từ JSON (Tab 4)
       if (req.method === "POST" && reqUrl.pathname === "/admin/import-json") {
         try {
           const form = await readFormBody(req);
@@ -427,16 +432,9 @@ export function startAdminAndHealthServer(): void {
           if (Array.isArray(parsed)) {
             rawItems = parsed as JsonItemInput[];
           } else if (parsed && typeof parsed === "object") {
-            const obj = parsed as {
-              items?: unknown;
-              recipes?: unknown;
-            };
-            if (Array.isArray(obj.items)) {
-              rawItems = obj.items as JsonItemInput[];
-            }
-            if (Array.isArray(obj.recipes)) {
-              extraRecipes = obj.recipes as JsonRecipeInput[];
-            }
+            const obj = parsed as { items?: unknown; recipes?: unknown };
+            if (Array.isArray(obj.items)) rawItems = obj.items as JsonItemInput[];
+            if (Array.isArray(obj.recipes)) extraRecipes = obj.recipes as JsonRecipeInput[];
           }
 
           if (rawItems.length === 0 && extraRecipes.length === 0) {
@@ -455,18 +453,14 @@ export function startAdminAndHealthServer(): void {
             const entry = rawItems[idx];
             if (!entry || typeof entry !== "object") continue;
 
-            const code = String(entry.code ?? "")
-              .trim()
-              .toLowerCase();
+            const code = String(entry.code ?? "").trim().toLowerCase();
             const name = String(entry.name ?? "")
               .normalize("NFC")
               .trim()
               .replace(/\s+/g, " ");
 
             if (!code || !name) {
-              res.writeHead(400, {
-                "Content-Type": "text/html; charset=utf-8",
-              });
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
                 `<h3>Phần tử thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
               );
@@ -478,6 +472,10 @@ export function startAdminAndHealthServer(): void {
             const dropPct = Number.isNaN(dropPctRaw)
               ? 0
               : Math.max(0, Math.min(100, dropPctRaw));
+            const baseKgRaw = Number(entry.base_kg ?? 0);
+            const baseKg = Number.isNaN(baseKgRaw)
+              ? 0
+              : Math.max(0, Math.round(baseKgRaw * 100) / 100);
             const description = String(entry.description ?? "").trim();
             const isActive =
               entry.is_active === undefined ? true : Boolean(entry.is_active);
@@ -485,16 +483,11 @@ export function startAdminAndHealthServer(): void {
             const buyRaw = Number(
               entry.buy_price ?? entry.base_buy_price ?? entry.base_price ?? 0
             );
-            const buyPrice = Number.isNaN(buyRaw)
-              ? 0
-              : Math.max(0, Math.floor(buyRaw));
+            const buyPrice = Number.isNaN(buyRaw) ? 0 : Math.max(0, Math.floor(buyRaw));
 
             const hasExplicitSell =
-              entry.sell_price !== undefined ||
-              entry.base_sell_price !== undefined;
-            const sellRaw = Number(
-              entry.sell_price ?? entry.base_sell_price ?? 0
-            );
+              entry.sell_price !== undefined || entry.base_sell_price !== undefined;
+            const sellRaw = Number(entry.sell_price ?? entry.base_sell_price ?? 0);
             const sellPrice = hasExplicitSell
               ? Number.isNaN(sellRaw)
                 ? 0
@@ -522,6 +515,7 @@ export function startAdminAndHealthServer(): void {
               name,
               rarity,
               drop_rate: dropPct / 100,
+              base_kg: baseKg,
               description,
               is_active: isActive,
               base_price: buyPrice,
@@ -534,9 +528,7 @@ export function startAdminAndHealthServer(): void {
 
             if (entry.recipe && typeof entry.recipe === "object") {
               const r = entry.recipe;
-              const harvestCode = String(
-                r.harvest_code ?? r.harvest_item_code ?? ""
-              )
+              const harvestCode = String(r.harvest_code ?? r.harvest_item_code ?? "")
                 .trim()
                 .toLowerCase();
               if (harvestCode) {
@@ -564,9 +556,7 @@ export function startAdminAndHealthServer(): void {
             const seedCode = String(r.seed_code ?? r.seed_item_code ?? "")
               .trim()
               .toLowerCase();
-            const harvestCode = String(
-              r.harvest_code ?? r.harvest_item_code ?? ""
-            )
+            const harvestCode = String(r.harvest_code ?? r.harvest_item_code ?? "")
               .trim()
               .toLowerCase();
             if (!seedCode || !harvestCode) continue;
@@ -576,14 +566,8 @@ export function startAdminAndHealthServer(): void {
             recipesToUpsert.push({
               seed_item_code: seedCode,
               harvest_item_code: harvestCode,
-              harvest_quantity: Math.max(
-                1,
-                Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
-              ),
-              grow_seconds: Math.max(
-                5,
-                Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
-              ),
+              harvest_quantity: Math.max(1, Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)),
+              grow_seconds: Math.max(5, Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)),
               updated_at: nowIso,
             });
           }
@@ -594,9 +578,7 @@ export function startAdminAndHealthServer(): void {
               .upsert(itemsToUpsert, { onConflict: "code" });
 
             if (itemErr) {
-              res.writeHead(500, {
-                "Content-Type": "text/html; charset=utf-8",
-              });
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
                 `<h3>Lỗi lưu danh sách vật phẩm: ${escapeHtml(itemErr.message)}</h3>`
               );
@@ -610,9 +592,7 @@ export function startAdminAndHealthServer(): void {
               .upsert(recipesToUpsert, { onConflict: "seed_item_code" });
 
             if (recErr) {
-              res.writeHead(500, {
-                "Content-Type": "text/html; charset=utf-8",
-              });
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
                 `<h3>Lỗi lưu công thức trồng: ${escapeHtml(recErr.message)}</h3>`
               );
@@ -635,7 +615,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 7. Giao diện trang quản trị /admin (4 Tab)
+      // 6. Giao diện trang quản trị /admin
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
         const saved = reqUrl.searchParams.get("saved") === "1";
@@ -661,7 +641,7 @@ export function startAdminAndHealthServer(): void {
             supabase
               .from("discord_items")
               .select(
-                "code, name, rarity, drop_rate, description, is_active, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
+                "code, name, rarity, drop_rate, base_kg, description, is_active, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
               )
               .order("drop_rate", { ascending: false }),
             supabase
@@ -696,12 +676,15 @@ export function startAdminAndHealthServer(): void {
             const pct = (Number(item.drop_rate ?? 0) * 100)
               .toFixed(2)
               .replace(/\.00$/, "");
+            const kgVal = Number(item.base_kg ?? 0);
+            const kgLabel = kgVal > 0 ? `${kgVal} kg` : "—";
             return [
               "<tr>",
               `  <td><code>${escapeHtml(item.code)}</code></td>`,
               `  <td><strong>${escapeHtml(item.name)}</strong></td>`,
               `  <td>${escapeHtml(item.rarity)}</td>`,
               `  <td>${pct}%</td>`,
+              `  <td>${kgLabel}</td>`,
               `  <td>${item.is_active ? "Đang bật" : "Đã ẩn"}</td>`,
               `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(item.description ?? "")}</td>`,
               "  <td>",
@@ -710,6 +693,7 @@ export function startAdminAndHealthServer(): void {
               `      data-name="${escapeHtml(item.name)}"`,
               `      data-rarity="${escapeHtml(item.rarity)}"`,
               `      data-pct="${pct}"`,
+              `      data-kg="${kgVal}"`,
               `      data-desc="${escapeHtml(item.description ?? "")}"`,
               `      data-active="${item.is_active ? "1" : "0"}"`,
               '      onclick="editItem(this)">Sửa</button>',
@@ -751,6 +735,7 @@ export function startAdminAndHealthServer(): void {
           .map((item) => {
             const baseBuy = Math.max(0, Number(item.base_price ?? 0));
             const baseSell = Math.max(0, Number(item.base_sell_price ?? 0));
+            const kgVal = Number(item.base_kg ?? 0);
             const buyOn = item.shop_buy_enabled !== false;
             const sellOn = item.shop_sell_enabled !== false;
             const live = shopPricingMap.get(item.code);
@@ -762,15 +747,16 @@ export function startAdminAndHealthServer(): void {
                   ? ` (+${live.changePercent}%)`
                   : ` (${live.changePercent}%)`
                 : "";
+            const kgSuffix = kgVal > 0 ? ` / ${kgVal}kg` : "";
             const liveText = live
-              ? `${live.canBuy ? "Mua " + live.buyPrice : "Tắt mua"} / ${live.canSell ? "Bán " + live.sellPrice : "Tắt bán"}${deltaText}`
+              ? `${live.canBuy ? "Mua " + live.buyPrice : "Tắt mua"} / ${live.canSell ? "Bán " + live.sellPrice + kgSuffix : "Tắt bán"}${deltaText}`
               : "Chưa mở giao dịch";
 
             return [
               "<tr>",
               `  <td><strong>${escapeHtml(item.name)}</strong> <code>${escapeHtml(item.code)}</code></td>`,
               `  <td><strong>${baseBuy}</strong></td>`,
-              `  <td><strong>${baseSell}</strong></td>`,
+              `  <td><strong>${baseSell}${kgSuffix}</strong></td>`,
               `  <td>${escapeHtml(statusText)}</td>`,
               `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(liveText)}</td>`,
               "  <td>",
@@ -801,6 +787,7 @@ export function startAdminAndHealthServer(): void {
               name: "Linh Thảo Hạt",
               rarity: "Thường",
               drop_percent: 25,
+              base_kg: 0,
               description: "Hạt giống linh thảo cơ bản",
               is_active: true,
               buy_price: 20,
@@ -818,10 +805,11 @@ export function startAdminAndHealthServer(): void {
               name: "Linh Thảo",
               rarity: "Thường",
               drop_percent: 0,
-              description: "Nông sản thu hoạch từ Linh Thảo Hạt",
+              base_kg: 5,
+              description: "Nông sản thu hoạch từ Linh Thảo Hạt (5kg cơ bản)",
               is_active: true,
               buy_price: 0,
-              sell_price: 45,
+              sell_price: 50,
               can_buy: false,
               can_sell: true,
             },
@@ -844,6 +832,7 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('f-name').value = btn.dataset.name || '';",
           "  document.getElementById('f-rarity').value = btn.dataset.rarity || 'Thường';",
           "  document.getElementById('f-pct').value = btn.dataset.pct || '0';",
+          "  document.getElementById('f-kg').value = btn.dataset.kg || '0';",
           "  document.getElementById('f-desc').value = btn.dataset.desc || '';",
           "  document.getElementById('f-active').checked = btn.dataset.active === '1';",
           "  document.getElementById('item-form-title').textContent = 'Đang sửa vật phẩm: ' + (btn.dataset.name || btn.dataset.code);",
@@ -852,6 +841,7 @@ export function startAdminAndHealthServer(): void {
           "}",
           "function resetItemForm() {",
           "  document.getElementById('item-form').reset();",
+          "  document.getElementById('f-kg').value = '0';",
           "  document.getElementById('f-active').checked = true;",
           "  document.getElementById('item-form-title').textContent = 'Thêm mới hoặc Cập nhật vật phẩm';",
           "  document.getElementById('item-submit-btn').textContent = 'Lưu vật phẩm';",
@@ -921,7 +911,7 @@ export function startAdminAndHealthServer(): void {
           "    .tab-panel { display: none; }",
           "    .tab-panel.active { display: block; }",
           "    .card { background: #1e293b; padding: 18px; border-radius: 12px; margin-bottom: 18px; }",
-          "    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }",
+          "    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 12px; }",
           "    label { display: block; font-size: 13px; color: #cbd5e1; margin-bottom: 4px; }",
           "    input, select, textarea { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; font-size: 14px; }",
           "    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.45; }",
@@ -949,46 +939,21 @@ export function startAdminAndHealthServer(): void {
           '        <h3 id="item-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật vật phẩm</h3>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
           '        <div class="grid">',
-          "          <div>",
-          "            <label>Mã vật phẩm (code)</label>",
-          '            <input type="text" id="f-code" name="code" required />',
-          "          </div>",
-          "          <div>",
-          "            <label>Tên hiển thị</label>",
-          '            <input type="text" id="f-name" name="name" required />',
-          "          </div>",
-          "          <div>",
-          "            <label>Độ hiếm</label>",
-          '            <select id="f-rarity" name="rarity">',
-          '              <option value="Thường">Thường</option>',
-          '              <option value="Hiếm">Hiếm</option>',
-          '              <option value="Sử Thi">Sử Thi</option>',
-          '              <option value="Truyền Thuyết">Truyền Thuyết</option>',
-          "            </select>",
-          "          </div>",
-          "          <div>",
-          "            <label>Tỉ lệ rơi (%)</label>",
-          '            <input type="number" id="f-pct" name="drop_percent" step="0.01" min="0" max="100" required />',
-          "          </div>",
+          '          <div><label>Mã vật phẩm (code)</label><input type="text" id="f-code" name="code" required /></div>',
+          '          <div><label>Tên hiển thị</label><input type="text" id="f-name" name="name" required /></div>',
+          '          <div><label>Độ hiếm</label><select id="f-rarity" name="rarity"><option value="Thường">Thường</option><option value="Hiếm">Hiếm</option><option value="Sử Thi">Sử Thi</option><option value="Truyền Thuyết">Truyền Thuyết</option></select></div>',
+          '          <div><label>Tỉ lệ rơi (%)</label><input type="number" id="f-pct" name="drop_percent" step="0.01" min="0" max="100" required /></div>',
+          '          <div><label>Hệ số kg cơ bản (0 = thường)</label><input type="number" id="f-kg" name="base_kg" step="0.1" min="0" value="0" required /></div>',
           "        </div>",
-          '        <div style="margin-top:12px">',
-          "          <label>Mô tả vật phẩm</label>",
-          '          <input type="text" id="f-desc" name="description" />',
-          "        </div>",
-          '        <div style="margin-top:12px">',
-          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer">',
-          '            <input type="checkbox" id="f-active" name="is_active" checked style="width:auto" />',
-          "            Đang kích hoạt (cho phép rơi khi !pray)",
-          "          </label>",
-          "        </div>",
+          '        <div style="margin-top:12px"><label>Mô tả vật phẩm</label><input type="text" id="f-desc" name="description" /></div>',
+          '        <div style="margin-top:12px"><label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="f-active" name="is_active" checked style="width:auto" /> Đang kích hoạt (cho phép rơi khi !pray)</label></div>',
           '        <button type="submit" id="item-submit-btn" class="btn-submit">Lưu vật phẩm</button>',
           '        <button type="button" class="btn-reset" onclick="resetItemForm()">Nhập mới</button>',
           "      </form>",
           '      <div class="card">',
           `        <h3 style="margin-top:0">Danh sách vật phẩm (Tổng tỉ lệ rơi: ${totalPctLabel}%)</h3>`,
-          '        <div style="overflow-x:auto"><table><thead><tr><th>Mã</th><th>Tên</th><th>Độ hiếm</th><th>Tỉ lệ</th><th>Trạng thái</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
-          rowsHtml ||
-            '<tr><td colspan="7" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
+          '        <div style="overflow-x:auto"><table><thead><tr><th>Mã</th><th>Tên</th><th>Độ hiếm</th><th>Tỉ lệ</th><th>Kg gốc</th><th>Trạng thái</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
+          rowsHtml || '<tr><td colspan="8" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
           "        </tbody></table></div></div>",
           "    </div>",
           `    <div id="panel-recipes" class="tab-panel ${activeTab === "recipes" ? "active" : ""}">`,
@@ -1005,8 +970,7 @@ export function startAdminAndHealthServer(): void {
           '        <button type="button" class="btn-reset" onclick="resetRecipeForm()">Nhập mới</button>',
           "      </form>",
           '      <div class="card"><h3 style="margin-top:0">Danh sách công thức gieo trồng</h3><div style="overflow-x:auto"><table><thead><tr><th>Hạt giống (Item 1)</th><th>Nông sản (Item 2)</th><th>Sản lượng</th><th>Thời gian lớn</th><th>Thao tác</th></tr></thead><tbody>',
-          recipeRowsHtml ||
-            '<tr><td colspan="5" style="color:#94a3b8">Chưa có công thức gieo trồng nào.</td></tr>',
+          recipeRowsHtml || '<tr><td colspan="5" style="color:#94a3b8">Chưa có công thức gieo trồng nào.</td></tr>',
           "      </tbody></table></div></div>",
           "    </div>",
           `    <div id="panel-shop" class="tab-panel ${activeTab === "shop" ? "active" : ""}">`,
@@ -1026,7 +990,7 @@ export function startAdminAndHealthServer(): void {
           '        <div class="grid">',
           `          <div><label>Chọn vật phẩm</label><select id="p-code" name="item_code" required>${itemOptionsHtml}</select></div>`,
           '          <div><label>Giá gốc Mua (điểm)</label><input type="number" id="p-buy" name="base_buy_price" min="0" value="0" oninput="autoFillSellPrice()" required /></div>',
-          '          <div><label>Giá gốc Bán (mặc định 80%, tự chỉnh được)</label><input type="number" id="p-sell" name="base_sell_price" min="0" value="0" required /></div>',
+          '          <div><label>Giá gốc Bán (ứng với mức kg cơ bản)</label><input type="number" id="p-sell" name="base_sell_price" min="0" value="0" required /></div>',
           "        </div>",
           '        <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap">',
           '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="p-buy-on" name="shop_buy_enabled" checked style="width:auto" /> Cho phép Mua trong Shop</label>',
@@ -1035,18 +999,17 @@ export function startAdminAndHealthServer(): void {
           '        <button type="submit" class="btn-submit">Lưu thiết lập Shop</button>',
           "      </form>",
           '      <div class="card"><h3 style="margin-top:0">Bảng giá gốc &amp; trạng thái Mua/Bán</h3><div style="overflow-x:auto"><table><thead><tr><th>Vật phẩm</th><th>Giá gốc Mua</th><th>Giá gốc Bán</th><th>Trạng thái</th><th>Giá chu kỳ hiện tại</th><th>Thao tác</th></tr></thead><tbody>',
-          shopPriceRowsHtml ||
-            '<tr><td colspan="6" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
+          shopPriceRowsHtml || '<tr><td colspan="6" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
           "      </tbody></table></div></div>",
           "    </div>",
           `    <div id="panel-import" class="tab-panel ${activeTab === "import" ? "active" : ""}">`,
           '      <form class="card" method="POST" action="/admin/import-json">',
-          '        <h3 style="margin-top:0">Nhập hàng loạt Vật phẩm, Giá Shop &amp; Công thức trồng (JSON)</h3>',
-          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Dán mảng JSON các vật phẩm (tự động cập nhật nếu trùng <code>code</code>). Có thể gắn trực tiếp <code>recipe</code> vào từng hạt giống để chỉ định hạt nào ra cây nào, sản lượng và thời gian lớn.</p>',
+          '        <h3 style="margin-top:0">Nhập hàng loạt Vật phẩm, Hệ số kg, Giá Shop &amp; Công thức trồng (JSON)</h3>',
+          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Thêm trường <code>"base_kg": 5</code> cho các nông sản cần tính cân nặng dao động (để <code>0</code> với hạt giống và vật phẩm thường).</p>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
           '        <textarea id="json-payload" name="json_payload" rows="16" placeholder="Dán mảng JSON [...] vào đây..." required></textarea>',
           `        <textarea id="json-sample-tpl" style="display:none">${escapeHtml(sampleJson)}</textarea>`,
-          '        <div>',
+          "        <div>",
           '          <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Nhập dữ liệu JSON</button>',
           '          <button type="button" class="btn-reset" onclick="fillSampleJson()">Điền JSON mẫu</button>',
           '          <button type="button" class="btn-reset" onclick="formatJsonBox()">Định dạng đẹp JSON</button>',
