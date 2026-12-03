@@ -1,6 +1,11 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import { findItemByCodeOrName, getItemByCode } from "../items.js";
+import {
+  colorizeItemName,
+  findItemByCodeOrName,
+  getItemByCode,
+  wrapAnsiBlock,
+} from "../items.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -8,7 +13,7 @@ export const commandInfo: CommandMeta = {
   aliases: ["inv"],
   command: "!bag [@user | info <tên_hoặc_mã> [@user]]",
   description:
-    "Xem bảng kho đồ gọn (tên, độ hiếm, số lượng) hoặc xem chi tiết vật phẩm qua !bag info <tên>.",
+    "Xem bảng kho đồ (tên vật phẩm tô màu theo cấp bậc, số lượng) hoặc xem chi tiết vật phẩm qua !bag info <tên>.",
 };
 
 type UserItemRow = {
@@ -81,21 +86,20 @@ export async function execute(message: Message): Promise<void> {
       .toFixed(2)
       .replace(/\.00$/, "");
 
+    const coloredTitleName = colorizeItemName(itemDef.name, itemDef.rarity);
+    const descParts = [wrapAnsiBlock([coloredTitleName])];
+    if (itemDef.description) {
+      descParts.push(`*${itemDef.description}*`);
+    } else {
+      descParts.push("*Vật phẩm chưa có mô tả chi tiết.*");
+    }
+
     const detailEmbed = new EmbedBuilder()
       .setColor(0x38bdf8)
-      .setTitle(`Chi Tiết Vật Phẩm — ${itemDef.name}`)
+      .setTitle("Chi Tiết Vật Phẩm")
       .setThumbnail(ownerUser.displayAvatarURL({ size: 256 }))
-      .setDescription(
-        itemDef.description
-          ? `*${itemDef.description}*`
-          : "*Vật phẩm chưa có mô tả chi tiết.*"
-      )
+      .setDescription(descParts.join("\n"))
       .addFields(
-        {
-          name: "Độ hiếm",
-          value: `**${itemDef.rarity}**`,
-          inline: true,
-        },
         {
           name: `Số lượng của ${ownerName}`,
           value: `**x${quantity}**`,
@@ -158,7 +162,12 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  const rows = (data ?? []) as UserItemRow[];
+  const rows = ((data ?? []) as UserItemRow[]).sort((a, b) =>
+    a.item_code.localeCompare(b.item_code, "en", {
+      numeric: true,
+      sensitivity: "base",
+    })
+  );
 
   const embed = new EmbedBuilder()
     .setColor(0x38bdf8)
@@ -175,16 +184,17 @@ export async function execute(message: Message): Promise<void> {
       "Kho đồ hiện đang trống. Hãy thử `!pray` để cầu cơ duyên nhận vật phẩm!"
     );
   } else {
-    const lines = await Promise.all(
+    const ansiLines = await Promise.all(
       rows.map(async (row) => {
         const def = await getItemByCode(row.item_code);
         const name = def ? def.name : row.item_code;
-        const rarity = def ? def.rarity : "Không rõ";
-        return `• **${name}** *(${rarity})* — **x${row.quantity}**`;
+        const rarity = def ? def.rarity : "Thường";
+        const coloredName = colorizeItemName(name, rarity);
+        return `• ${coloredName} (${row.item_code}) — x${row.quantity}`;
       })
     );
 
-    embed.setDescription(lines.join("\n"));
+    embed.setDescription(wrapAnsiBlock(ansiLines));
   }
 
   await message.reply({ embeds: [embed] });
