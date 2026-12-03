@@ -100,8 +100,6 @@ export async function execute(message: Message): Promise<void> {
   const coloredName = colorizeItemName(itemDef.name, itemDef.rarity);
 
   await message.reply(
-    `🎁 <@${message.author.id}> đã tặng vật phẩm cho <@${targetUser.id}>!\n` +
-      wrapAnsiBlock([`x${quantity} ${coloredName}`]) +
-      `\nKho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
-  );
+  `🎁 <@${message.author.id}> đã tặng **x${quantity}** ${formatItemName(itemDef.name, itemDef.rarity)} cho <@${targetUser.id}>!\nKho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
+);
 }
