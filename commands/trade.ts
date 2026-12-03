@@ -6,8 +6,14 @@ import {
   type ButtonInteraction,
   type Message,
 } from "discord.js";
-import { findItemByCodeOrName, getItemByCode } from "../items.js";
+import {
+  colorizeItemName,
+  findItemByCodeOrName,
+  getItemByCode,
+  wrapAnsiBlock,
+} from "../items.js";
 import { supabase } from "../supabase.js";
+
 export const commandInfo = {
   name: "trade",
   command: "!trade @user <món_bạn> [sl1] <món_họ> [sl2]",
@@ -19,8 +25,6 @@ export const buttonPrefixes = [
   "trade_decline:",
   "trade_cancel:",
 ];
-// Đổi: export async function handleTradeCommand -> export async function execute
-// Đổi: export async function handleTradeButton -> export async function handleButton
 
 const TRADE_TIMEOUT_SECONDS = 30;
 
@@ -47,7 +51,9 @@ type ParsedSide = {
   quantity: number;
 };
 
-function parseTwoTradeSides(raw: string): { left: ParsedSide; right: ParsedSide } | null {
+function parseTwoTradeSides(
+  raw: string
+): { left: ParsedSide; right: ParsedSide } | null {
   const tokens = raw.trim().split(/\s+/).filter(Boolean);
   if (tokens.length < 2) return null;
 
@@ -161,11 +167,15 @@ export async function execute(message: Message): Promise<void> {
   const requestDef = await findItemByCodeOrName(parsed.right.itemCode);
 
   if (!offerDef) {
-    await message.reply(`Không tìm thấy vật phẩm bạn muốn đưa: \`${parsed.left.itemCode}\`.`);
+    await message.reply(
+      `Không tìm thấy vật phẩm bạn muốn đưa: \`${parsed.left.itemCode}\`.`
+    );
     return;
   }
   if (!requestDef) {
-    await message.reply(`Không tìm thấy vật phẩm bạn muốn nhận: \`${parsed.right.itemCode}\`.`);
+    await message.reply(
+      `Không tìm thấy vật phẩm bạn muốn nhận: \`${parsed.right.itemCode}\`.`
+    );
     return;
   }
 
@@ -225,6 +235,8 @@ export async function execute(message: Message): Promise<void> {
   }
 
   const tradeId = inserted.id as string;
+  const coloredOffer = colorizeItemName(offerDef.name, offerDef.rarity);
+  const coloredRequest = colorizeItemName(requestDef.name, requestDef.rarity);
 
   const embed = new EmbedBuilder()
     .setColor(0xa855f7)
@@ -235,12 +247,16 @@ export async function execute(message: Message): Promise<void> {
     .addFields(
       {
         name: "Bên đề nghị đưa ra",
-        value: `<@${message.author.id}>\n**x${parsed.left.quantity} ${offerDef.name}** *[${offerDef.rarity}]*`,
+        value: `<@${message.author.id}>\n${wrapAnsiBlock([
+          `x${parsed.left.quantity} ${coloredOffer}`,
+        ])}`,
         inline: true,
       },
       {
         name: "Yêu cầu nhận lại",
-        value: `<@${targetUser.id}>\n**x${parsed.right.quantity} ${requestDef.name}** *[${requestDef.rarity}]*`,
+        value: `<@${targetUser.id}>\n${wrapAnsiBlock([
+          `x${parsed.right.quantity} ${coloredRequest}`,
+        ])}`,
         inline: true,
       }
     )
@@ -417,12 +433,14 @@ export async function handleTradeButton(
   if (!res?.ok) {
     const reasonMap: Record<string, string> = {
       expired: `Lời mời trao đổi đã hết hạn sau ${TRADE_TIMEOUT_SECONDS} giây.`,
-      already_closed: "Lời mời trao đổi này đã được xử lý hoặc đã hủy trước đó.",
+      already_closed:
+        "Lời mời trao đổi này đã được xử lý hoặc đã hủy trước đó.",
       requester_missing_item: `<@${trade.requester_id}> hiện không còn đủ vật phẩm để giao dịch.`,
       target_missing_item: "Bạn hiện không còn đủ vật phẩm để hoàn tất trao đổi.",
     };
     await interaction.reply({
-      content: reasonMap[res?.reason ?? ""] ?? "Không thể hoàn tất giao dịch lúc này.",
+      content:
+        reasonMap[res?.reason ?? ""] ?? "Không thể hoàn tất giao dịch lúc này.",
       ephemeral: true,
     });
     return;
@@ -430,11 +448,23 @@ export async function handleTradeButton(
 
   const offerDef = await getItemByCode(trade.offer_item_code);
   const requestDef = await getItemByCode(trade.request_item_code);
-  const offerName = offerDef?.name ?? trade.offer_item_code;
-  const requestName = requestDef?.name ?? trade.request_item_code;
+  const coloredOffer = colorizeItemName(
+    offerDef?.name ?? trade.offer_item_code,
+    offerDef?.rarity
+  );
+  const coloredRequest = colorizeItemName(
+    requestDef?.name ?? trade.request_item_code,
+    requestDef?.rarity
+  );
 
   await interaction.update({
-    content: `✅ **Trao đổi thành công!**\n• <@${trade.requester_id}> nhận **x${trade.request_quantity} ${requestName}** và giao **x${trade.offer_quantity} ${offerName}**.\n• <@${trade.target_id}> nhận **x${trade.offer_quantity} ${offerName}** và giao **x${trade.request_quantity} ${requestName}**.`,
+    content:
+      `✅ **Trao đổi thành công!**\n` +
+      `• <@${trade.requester_id}> nhận **x${trade.request_quantity}** và giao **x${trade.offer_quantity}**.\n` +
+      `• <@${trade.target_id}> nhận **x${trade.offer_quantity}** và giao **x${trade.request_quantity}**.\n` +
+      wrapAnsiBlock([
+        `Vật phẩm trao đổi: x${trade.offer_quantity} ${coloredOffer} ⇄ x${trade.request_quantity} ${coloredRequest}`,
+      ]),
     components: [],
   });
 }
