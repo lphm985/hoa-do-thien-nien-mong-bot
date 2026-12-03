@@ -615,7 +615,332 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 6. Giao diện trang quản trị /admin
+      // 6. Tạo mới / Cập nhật Túi Hạt Gacha (Tab 5)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-gacha-pack"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const code = (form.get("pack_item_code") ?? "").trim().toLowerCase();
+          const name = (form.get("pack_name") ?? "")
+            .normalize("NFC")
+            .trim()
+            .replace(/\s+/g, " ");
+          const rarity = (form.get("rarity") ?? "Hiếm").trim();
+          const buyPrice = Math.max(
+            0,
+            Number.parseInt(form.get("buy_price") ?? "1000", 10) || 0
+          );
+          const pityThreshold = Math.max(
+            0,
+            Number.parseInt(form.get("pity_threshold") ?? "0", 10) || 0
+          );
+          const sortOrder =
+            Number.parseInt(form.get("sort_order") ?? "0", 10) || 0;
+          const description = (form.get("description") ?? "").trim();
+          const shopBuyEnabled = form.get("shop_buy_enabled") === "on";
+          const isEnabled = form.get("is_enabled") === "on";
+
+          if (!code || !name) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Vui lòng nhập đầy đủ mã túi và tên túi. <a href='javascript:history.back()'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const nowIso = new Date().toISOString();
+
+          // Tự động tạo/cập nhật item túi hạt trong discord_items
+          const { error: itemErr } = await supabase
+            .from("discord_items")
+            .upsert(
+              {
+                code,
+                name,
+                rarity,
+                drop_rate: 0,
+                base_kg: 0,
+                description,
+                is_active: false,
+                base_price: buyPrice,
+                base_sell_price: 0,
+                shop_buy_enabled: shopBuyEnabled,
+                shop_sell_enabled: false,
+                shop_enabled: shopBuyEnabled,
+                updated_at: nowIso,
+              },
+              { onConflict: "code" }
+            );
+
+          if (itemErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu vật phẩm túi hạt: ${escapeHtml(itemErr.message)}</h3>`
+            );
+            return;
+          }
+
+          const { error: packErr } = await supabase
+            .from("discord_gacha_packs")
+            .upsert(
+              {
+                pack_item_code: code,
+                is_enabled: isEnabled,
+                pity_threshold: pityThreshold,
+                sort_order: sortOrder,
+                updated_at: nowIso,
+              },
+              { onConflict: "pack_item_code" }
+            );
+
+          if (packErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu cấu hình túi hạt: ${escapeHtml(packErr.message)}</h3>`
+            );
+            return;
+          }
+
+          await getActiveItems(true);
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=gacha&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu gacha pack:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu Túi Hạt.");
+        }
+        return;
+      }
+
+      // 7. Thêm / Sửa phần thưởng bên trong Túi Hạt (Tab 5)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-gacha-pack-item"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const entryId = (form.get("entry_id") ?? "").trim();
+          const packCode = (form.get("pack_item_code") ?? "")
+            .trim()
+            .toLowerCase();
+          const rewardCode = (form.get("reward_item_code") ?? "")
+            .trim()
+            .toLowerCase();
+          const quantity = Math.max(
+            1,
+            Number.parseInt(form.get("quantity") ?? "1", 10) || 1
+          );
+          const weightRaw = Number(form.get("weight") ?? "10");
+          const weight = Number.isNaN(weightRaw)
+            ? 10
+            : Math.max(0.0001, Math.round(weightRaw * 10000) / 10000);
+          const isFeatured = form.get("is_featured") === "on";
+          const isActive = form.get("is_active") === "on";
+
+          if (!packCode || !rewardCode) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Vui lòng chọn Túi Hạt và Vật phẩm rơi ra. <a href='javascript:history.back()'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          if (entryId) {
+            const { error } = await supabase
+              .from("discord_gacha_pack_items")
+              .update({
+                pack_item_code: packCode,
+                reward_item_code: rewardCode,
+                quantity,
+                weight,
+                is_featured: isFeatured,
+                is_active: isActive,
+              })
+              .eq("id", entryId);
+
+            if (error) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi cập nhật vật phẩm trong túi: ${escapeHtml(error.message)}</h3>`
+              );
+              return;
+            }
+          } else {
+            const { error } = await supabase
+              .from("discord_gacha_pack_items")
+              .insert({
+                pack_item_code: packCode,
+                reward_item_code: rewardCode,
+                quantity,
+                weight,
+                is_featured: isFeatured,
+                is_active: isActive,
+              });
+
+            if (error) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi thêm vật phẩm vào túi: ${escapeHtml(error.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=gacha&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu gacha pack item:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu phần thưởng Túi Hạt.");
+        }
+        return;
+      }
+
+      // 8. Xóa phần thưởng khỏi Túi Hạt (Tab 5)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/delete-gacha-pack-item"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const entryId = (form.get("entry_id") ?? "").trim();
+          if (entryId) {
+            await supabase
+              .from("discord_gacha_pack_items")
+              .delete()
+              .eq("id", entryId);
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=gacha&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi xóa gacha pack item:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi xóa phần thưởng Túi Hạt.");
+        }
+        return;
+      }
+
+      // 9. Lưu cấu hình giá mở rộng Ô Ruộng & Tủ Trưng Bày (Tab 5)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-sink-config"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const plotBaseCost = Math.max(
+            1,
+            Number.parseInt(form.get("plot_base_cost") ?? "2000", 10) || 2000
+          );
+          const plotMultiplier = Math.max(
+            1,
+            Number(form.get("plot_multiplier") ?? "2.2") || 2.2
+          );
+          const plotMaxSlots = Math.max(
+            4,
+            Math.min(
+              50,
+              Number.parseInt(form.get("plot_max_slots") ?? "20", 10) || 20
+            )
+          );
+
+          const showcaseBaseCost = Math.max(
+            1,
+            Number.parseInt(form.get("showcase_base_cost") ?? "2000", 10) ||
+              2000
+          );
+          const showcaseMultiplier = Math.max(
+            1,
+            Number(form.get("showcase_multiplier") ?? "2.0") || 2.0
+          );
+          const showcaseMaxSlots = Math.max(
+            10,
+            Math.min(
+              50,
+              Number.parseInt(form.get("showcase_max_slots") ?? "25", 10) || 25
+            )
+          );
+
+          const { error } = await supabase.from("discord_sink_config").upsert(
+            {
+              id: 1,
+              plot_base_cost: plotBaseCost,
+              plot_multiplier: plotMultiplier,
+              plot_max_slots: plotMaxSlots,
+              showcase_base_cost: showcaseBaseCost,
+              showcase_multiplier: showcaseMultiplier,
+              showcase_max_slots: showcaseMaxSlots,
+              updated_at: new Date().toISOString(),
+            },
+            { onConflict: "id" }
+          );
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu cấu hình mở rộng: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=gacha&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu sink config:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu cấu hình mở rộng.");
+        }
+        return;
+      }
+
+      // 10. Giao diện trang quản trị /admin
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
         const saved = reqUrl.searchParams.get("saved") === "1";
@@ -628,7 +953,9 @@ export function startAdminAndHealthServer(): void {
               ? "shop"
               : tabParam === "import"
                 ? "import"
-                : "items";
+                : tabParam === "gacha"
+                  ? "gacha"
+                  : "items";
 
         if (!checkPassword(pw)) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -636,29 +963,60 @@ export function startAdminAndHealthServer(): void {
           return;
         }
 
-        const [{ data: itemsData }, { data: recipesData }, shopSnapshot] =
-          await Promise.all([
-            supabase
-              .from("discord_items")
-              .select(
-                "code, name, rarity, drop_rate, base_kg, description, is_active, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
-              )
-              .order("drop_rate", { ascending: false }),
-            supabase
-              .from("discord_crop_recipes")
-              .select(
-                "seed_item_code, harvest_item_code, harvest_quantity, grow_seconds"
-              )
-              .order("grow_seconds", { ascending: true }),
-            getShopSnapshot(),
-          ]);
+        const [
+          { data: itemsData },
+          { data: recipesData },
+          shopSnapshot,
+          { data: gachaPacksData },
+          { data: gachaPackItemsData },
+          { data: sinkCfgData },
+        ] = await Promise.all([
+          supabase
+            .from("discord_items")
+            .select(
+              "code, name, rarity, drop_rate, base_kg, description, is_active, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
+            )
+            .order("drop_rate", { ascending: false }),
+          supabase
+            .from("discord_crop_recipes")
+            .select(
+              "seed_item_code, harvest_item_code, harvest_quantity, grow_seconds"
+            )
+            .order("grow_seconds", { ascending: true }),
+          getShopSnapshot(),
+          supabase
+            .from("discord_gacha_packs")
+            .select("*")
+            .order("sort_order", { ascending: true }),
+          supabase
+            .from("discord_gacha_pack_items")
+            .select("*")
+            .order("weight", { ascending: false }),
+          supabase
+            .from("discord_sink_config")
+            .select("*")
+            .eq("id", 1)
+            .maybeSingle(),
+        ]);
 
         const items = itemsData ?? [];
         const recipes = recipesData ?? [];
+        const gachaPacks = gachaPacksData ?? [];
+        const gachaPackItems = gachaPackItemsData ?? [];
+        const itemMap = new Map(items.map((i) => [i.code, i]));
         const itemNameMap = new Map(items.map((i) => [i.code, i.name]));
         const shopPricingMap = new Map(
           shopSnapshot.items.map((s) => [s.code, s])
         );
+
+        const sinkCfg = {
+          plot_base_cost: Number(sinkCfgData?.plot_base_cost ?? 2000),
+          plot_multiplier: Number(sinkCfgData?.plot_multiplier ?? 2.2),
+          plot_max_slots: Number(sinkCfgData?.plot_max_slots ?? 20),
+          showcase_base_cost: Number(sinkCfgData?.showcase_base_cost ?? 2000),
+          showcase_multiplier: Number(sinkCfgData?.showcase_multiplier ?? 2.0),
+          showcase_max_slots: Number(sinkCfgData?.showcase_max_slots ?? 25),
+        };
 
         const totalPercent = items
           .filter((i) => i.is_active)
@@ -669,6 +1027,13 @@ export function startAdminAndHealthServer(): void {
             (i) =>
               `<option value="${escapeHtml(i.code)}">${escapeHtml(i.name)} (${escapeHtml(i.code)})</option>`
           )
+          .join("");
+
+        const packOptionsHtml = gachaPacks
+          .map((p) => {
+            const pName = itemNameMap.get(p.pack_item_code) ?? p.pack_item_code;
+            return `<option value="${escapeHtml(p.pack_item_code)}">${escapeHtml(pName)} (${escapeHtml(p.pack_item_code)})</option>`;
+          })
           .join("");
 
         const rowsHtml = items
@@ -774,6 +1139,95 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
+        // Bảng danh sách các loại Túi Hạt Gacha
+        const packRowsHtml = gachaPacks
+          .map((p) => {
+            const def = itemMap.get(p.pack_item_code);
+            const name = def?.name ?? p.pack_item_code;
+            const rarity = def?.rarity ?? "Hiếm";
+            const buyPrice = Number(def?.base_price ?? 0);
+            const shopOn = def?.shop_buy_enabled !== false;
+            const desc = def?.description ?? "";
+
+            return [
+              "<tr>",
+              `  <td><code>${escapeHtml(p.pack_item_code)}</code></td>`,
+              `  <td><strong>${escapeHtml(name)}</strong></td>`,
+              `  <td>${escapeHtml(rarity)}</td>`,
+              `  <td><strong>${buyPrice}</strong>đ (${shopOn ? "Bán !shop tui" : "Ẩn shop"})</td>`,
+              `  <td>${p.pity_threshold > 0 ? p.pity_threshold + " lần" : "Tắt"}</td>`,
+              `  <td>${p.is_enabled ? "Cho mở" : "Khóa mở"}</td>`,
+              "  <td>",
+              '    <button type="button" class="btn-edit"',
+              `      data-code="${escapeHtml(p.pack_item_code)}"`,
+              `      data-name="${escapeHtml(name)}"`,
+              `      data-rarity="${escapeHtml(rarity)}"`,
+              `      data-price="${buyPrice}"`,
+              `      data-pity="${p.pity_threshold}"`,
+              `      data-sort="${p.sort_order}"`,
+              `      data-desc="${escapeHtml(desc)}"`,
+              `      data-shopon="${shopOn ? "1" : "0"}"`,
+              `      data-enabled="${p.is_enabled ? "1" : "0"}"`,
+              '      onclick="editGachaPack(this)">Sửa túi</button>',
+              "  </td>",
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
+
+        // Tính tổng trọng số theo từng túi để hiển thị % chính xác
+        const weightByPack = new Map<string, number>();
+        for (const entry of gachaPackItems) {
+          if (!entry.is_active) continue;
+          weightByPack.set(
+            entry.pack_item_code,
+            (weightByPack.get(entry.pack_item_code) ?? 0) + Number(entry.weight ?? 0)
+          );
+        }
+
+        const packItemRowsHtml = gachaPackItems
+          .map((entry) => {
+            const packLabel =
+              itemNameMap.get(entry.pack_item_code) ?? entry.pack_item_code;
+            const rewardLabel = itemNameMap.get(entry.reward_item_code)
+              ? `${itemNameMap.get(entry.reward_item_code)} (${entry.reward_item_code})`
+              : entry.reward_item_code;
+            const totalW = weightByPack.get(entry.pack_item_code) ?? 0;
+            const w = Number(entry.weight ?? 0);
+            const pct =
+              entry.is_active && totalW > 0
+                ? ((w / totalW) * 100).toFixed(2).replace(/\.00$/, "") + "%"
+                : "0% (Đang tắt)";
+
+            return [
+              "<tr>",
+              `  <td><strong>${escapeHtml(packLabel)}</strong></td>`,
+              `  <td>${escapeHtml(rewardLabel)}${entry.is_featured ? " 🌟" : ""}</td>`,
+              `  <td>x${entry.quantity}</td>`,
+              `  <td>${w}</td>`,
+              `  <td><strong>${pct}</strong></td>`,
+              `  <td>${entry.is_featured ? "Cực hiếm (Pity)" : "Thường"}</td>`,
+              '  <td style="white-space:nowrap">',
+              '    <button type="button" class="btn-edit"',
+              `      data-id="${escapeHtml(entry.id)}"`,
+              `      data-pack="${escapeHtml(entry.pack_item_code)}"`,
+              `      data-reward="${escapeHtml(entry.reward_item_code)}"`,
+              `      data-qty="${entry.quantity}"`,
+              `      data-weight="${w}"`,
+              `      data-featured="${entry.is_featured ? "1" : "0"}"`,
+              `      data-active="${entry.is_active ? "1" : "0"}"`,
+              '      onclick="editPackReward(this)">Sửa</button>',
+              '    <form method="POST" action="/admin/delete-gacha-pack-item" style="display:inline;margin-left:6px" onsubmit="return confirm(\'Xóa phần thưởng này khỏi túi?\')">',
+              `      <input type="hidden" name="password" value="${escapeHtml(pw)}" />`,
+              `      <input type="hidden" name="entry_id" value="${escapeHtml(entry.id)}" />`,
+              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
+              "    </form>",
+              "  </td>",
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
+
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
         const pwAttr = escapeHtml(pw);
         const noticeText = customMsg
@@ -821,7 +1275,7 @@ export function startAdminAndHealthServer(): void {
         const clientScript = [
           "<script>",
           "function switchTab(tab) {",
-          "  ['items', 'recipes', 'shop', 'import'].forEach(function(t) {",
+          "  ['items', 'recipes', 'shop', 'import', 'gacha'].forEach(function(t) {",
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
@@ -879,6 +1333,49 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('price-form-title').textContent = 'Cấu hình Shop cho: ' + (btn.dataset.name || btn.dataset.code);",
           "  document.getElementById('price-form').scrollIntoView({ behavior: 'smooth' });",
           "}",
+          "function editGachaPack(btn) {",
+          "  switchTab('gacha');",
+          "  document.getElementById('pk-code').value = btn.dataset.code || '';",
+          "  document.getElementById('pk-name').value = btn.dataset.name || '';",
+          "  document.getElementById('pk-rarity').value = btn.dataset.rarity || 'Hiếm';",
+          "  document.getElementById('pk-price').value = btn.dataset.price || '1000';",
+          "  document.getElementById('pk-pity').value = btn.dataset.pity || '0';",
+          "  document.getElementById('pk-sort').value = btn.dataset.sort || '0';",
+          "  document.getElementById('pk-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('pk-shopon').checked = btn.dataset.shopon === '1';",
+          "  document.getElementById('pk-enabled').checked = btn.dataset.enabled === '1';",
+          "  document.getElementById('pack-form-title').textContent = 'Đang sửa Túi Hạt: ' + (btn.dataset.name || btn.dataset.code);",
+          "  document.getElementById('pack-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
+          "function resetGachaPackForm() {",
+          "  document.getElementById('pack-form').reset();",
+          "  document.getElementById('pk-price').value = '1000';",
+          "  document.getElementById('pk-pity').value = '0';",
+          "  document.getElementById('pk-sort').value = '0';",
+          "  document.getElementById('pk-shopon').checked = true;",
+          "  document.getElementById('pk-enabled').checked = true;",
+          "  document.getElementById('pack-form-title').textContent = 'Tạo mới hoặc Cập nhật Túi Hạt Gacha';",
+          "}",
+          "function editPackReward(btn) {",
+          "  switchTab('gacha');",
+          "  document.getElementById('pr-id').value = btn.dataset.id || '';",
+          "  document.getElementById('pr-pack').value = btn.dataset.pack || '';",
+          "  document.getElementById('pr-reward').value = btn.dataset.reward || '';",
+          "  document.getElementById('pr-qty').value = btn.dataset.qty || '1';",
+          "  document.getElementById('pr-weight').value = btn.dataset.weight || '10';",
+          "  document.getElementById('pr-featured').checked = btn.dataset.featured === '1';",
+          "  document.getElementById('pr-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('pack-reward-title').textContent = 'Đang sửa vật phẩm trong túi: ' + (btn.dataset.pack || '');",
+          "  document.getElementById('pack-reward-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
+          "function resetPackRewardForm() {",
+          "  document.getElementById('pack-reward-form').reset();",
+          "  document.getElementById('pr-id').value = '';",
+          "  document.getElementById('pr-qty').value = '1';",
+          "  document.getElementById('pr-weight').value = '10';",
+          "  document.getElementById('pr-active').checked = true;",
+          "  document.getElementById('pack-reward-title').textContent = 'Thêm hoặc Sửa hạt giống bên trong Túi Hạt';",
+          "}",
           "function fillSampleJson() {",
           "  var tpl = document.getElementById('json-sample-tpl').value;",
           "  document.getElementById('json-payload').value = tpl;",
@@ -904,7 +1401,7 @@ export function startAdminAndHealthServer(): void {
           "  <title>Quản Trị — Hoạ Đồ</title>",
           "  <style>",
           "    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }",
-          "    .container { max-width: 960px; margin: 0 auto; }",
+          "    .container { max-width: 980px; margin: 0 auto; }",
           "    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }",
           "    .tab-btn { flex: 1; min-width: 110px; padding: 11px; border-radius: 10px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; font-weight: 700; font-size: 14px; cursor: pointer; margin-top: 0; }",
           "    .tab-btn.active { background: #f59e0b; color: #0f172a; border-color: #f59e0b; }",
@@ -933,6 +1430,7 @@ export function startAdminAndHealthServer(): void {
           `      <button type="button" id="btn-tab-recipes" class="tab-btn ${activeTab === "recipes" ? "active" : ""}" onclick="switchTab('recipes')">2. Công thức trồng (${recipes.length})</button>`,
           `      <button type="button" id="btn-tab-shop" class="tab-btn ${activeTab === "shop" ? "active" : ""}" onclick="switchTab('shop')">3. Shop &amp; Biến động</button>`,
           `      <button type="button" id="btn-tab-import" class="tab-btn ${activeTab === "import" ? "active" : ""}" onclick="switchTab('import')">4. Nhập JSON</button>`,
+          `      <button type="button" id="btn-tab-gacha" class="tab-btn ${activeTab === "gacha" ? "active" : ""}" onclick="switchTab('gacha')">5. Túi Hạt &amp; Mở rộng (${gachaPacks.length})</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -1014,6 +1512,64 @@ export function startAdminAndHealthServer(): void {
           '          <button type="button" class="btn-reset" onclick="fillSampleJson()">Điền JSON mẫu</button>',
           '          <button type="button" class="btn-reset" onclick="formatJsonBox()">Định dạng đẹp JSON</button>',
           "        </div>",
+          "      </form>",
+          "    </div>",
+          `    <div id="panel-gacha" class="tab-panel ${activeTab === "gacha" ? "active" : ""}">`,
+          '      <form id="pack-form" class="card" method="POST" action="/admin/save-gacha-pack">',
+          '        <h3 id="pack-form-title" style="margin-top:0">Tạo mới hoặc Cập nhật Túi Hạt Gacha</h3>',
+          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Mỗi Túi Hạt được tạo ra như một vật phẩm thật, tự động bày bán trong <code>!shop tui</code> và mở bằng <code>!open &lt;mã_túi&gt;</code>.</p>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          '          <div><label>Mã Túi Hạt (vd: tui_hat_thuong)</label><input type="text" id="pk-code" name="pack_item_code" required /></div>',
+          '          <div><label>Tên hiển thị (vd: Túi Hạt Thường)</label><input type="text" id="pk-name" name="pack_name" required /></div>',
+          '          <div><label>Độ hiếm</label><select id="pk-rarity" name="rarity"><option value="Thường">Thường</option><option value="Hiếm" selected>Hiếm</option><option value="Sử Thi">Sử Thi</option><option value="Truyền Thuyết">Truyền Thuyết</option></select></div>',
+          '          <div><label>Giá bán trong !shop tui (điểm)</label><input type="number" id="pk-price" name="buy_price" min="0" value="1000" required /></div>',
+          '          <div><label>Mốc bảo hiểm Pity (0 = tắt)</label><input type="number" id="pk-pity" name="pity_threshold" min="0" value="0" required /></div>',
+          '          <div><label>Thứ tự hiển thị</label><input type="number" id="pk-sort" name="sort_order" value="0" required /></div>',
+          "        </div>",
+          '        <div style="margin-top:12px"><label>Mô tả túi hạt</label><input type="text" id="pk-desc" name="description" placeholder="Ví dụ: Chứa hạt giống sơ cấp và trung cấp..." /></div>',
+          '        <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap">',
+          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pk-shopon" name="shop_buy_enabled" checked style="width:auto" /> Mở bán trong !shop tui</label>',
+          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pk-enabled" name="is_enabled" checked style="width:auto" /> Cho phép người chơi !open túi này</label>',
+          "        </div>",
+          '        <button type="submit" class="btn-submit" style="background:#a855f7;color:#fff">Lưu Túi Hạt</button>',
+          '        <button type="button" class="btn-reset" onclick="resetGachaPackForm()">Tạo túi mới</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Danh sách các loại Túi Hạt Gacha</h3><div style="overflow-x:auto"><table><thead><tr><th>Mã túi</th><th>Tên túi</th><th>Độ hiếm</th><th>Giá Shop</th><th>Bảo hiểm Pity</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>',
+          packRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có Túi Hạt nào. Hãy tạo túi đầu tiên ở form phía trên!</td></tr>',
+          "      </tbody></table></div></div>",
+          '      <form id="pack-reward-form" class="card" method="POST" action="/admin/save-gacha-pack-item">',
+          '        <h3 id="pack-reward-title" style="margin-top:0">Thêm hoặc Sửa hạt giống bên trong Túi Hạt</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <input type="hidden" id="pr-id" name="entry_id" value="" />',
+          '        <div class="grid">',
+          `          <div><label>Chọn Túi Hạt</label><select id="pr-pack" name="pack_item_code" required>${packOptionsHtml}</select></div>`,
+          `          <div><label>Hạt giống / Vật phẩm rơi ra</label><select id="pr-reward" name="reward_item_code" required>${itemOptionsHtml}</select></div>`,
+          '          <div><label>Số lượng nhận</label><input type="number" id="pr-qty" name="quantity" min="1" value="1" required /></div>',
+          '          <div><label>Trọng số tỉ lệ (weight)</label><input type="number" id="pr-weight" name="weight" step="0.01" min="0.01" value="10" required /></div>',
+          "        </div>",
+          '        <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap">',
+          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pr-featured" name="is_featured" style="width:auto" /> Giải cực hiếm 🌟 (áp dụng bảo hiểm Pity)</label>',
+          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pr-active" name="is_active" checked style="width:auto" /> Đang bật</label>',
+          "        </div>",
+          '        <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Lưu phần thưởng vào túi</button>',
+          '        <button type="button" class="btn-reset" onclick="resetPackRewardForm()">Nhập mới</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Tỉ lệ vật phẩm bên trong từng Túi Hạt</h3><div style="overflow-x:auto"><table><thead><tr><th>Thuộc Túi Hạt</th><th>Vật phẩm rơi ra</th><th>Số lượng</th><th>Trọng số</th><th>Tỉ lệ thực tế</th><th>Phân loại</th><th>Thao tác</th></tr></thead><tbody>',
+          packItemRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có vật phẩm nào bên trong các Túi Hạt.</td></tr>',
+          "      </tbody></table></div></div>",
+          '      <form class="card" method="POST" action="/admin/save-sink-config">',
+          '        <h3 style="margin-top:0">Cấu hình giá mở rộng cấp số nhân (!plant unlock &amp; !showcase expand)</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Giá gốc mở ô ruộng đầu (điểm)</label><input type="number" name="plot_base_cost" min="1" value="${sinkCfg.plot_base_cost}" required /></div>`,
+          `          <div><label>Hệ số nhân giá ô ruộng</label><input type="number" name="plot_multiplier" step="0.05" min="1" value="${sinkCfg.plot_multiplier}" required /></div>`,
+          `          <div><label>Số ô ruộng tối đa</label><input type="number" name="plot_max_slots" min="4" max="50" value="${sinkCfg.plot_max_slots}" required /></div>`,
+          `          <div><label>Giá gốc mở ô Tủ Trưng Bày</label><input type="number" name="showcase_base_cost" min="1" value="${sinkCfg.showcase_base_cost}" required /></div>`,
+          `          <div><label>Hệ số nhân giá Tủ Trưng Bày</label><input type="number" name="showcase_multiplier" step="0.05" min="1" value="${sinkCfg.showcase_multiplier}" required /></div>`,
+          `          <div><label>Số ô Tủ Trưng Bày tối đa</label><input type="number" name="showcase_max_slots" min="10" max="50" value="${sinkCfg.showcase_max_slots}" required /></div>`,
+          "        </div>",
+          '        <button type="submit" class="btn-submit">Lưu cấu hình mở rộng</button>',
           "      </form>",
           "    </div>",
           "  </div>",
