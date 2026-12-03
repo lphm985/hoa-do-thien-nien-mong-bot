@@ -10,10 +10,18 @@ export const commandInfo: CommandMeta = {
     "Thu hoạch nông sản trên các ô ruộng đã chín (vd: !harvest hoặc !harvest 1-3,5).",
 };
 
+type CropHarvestEntry = {
+  item_code: string;
+  weight_kg: number;
+  base_kg: number;
+  quantity: number;
+};
+
 type HarvestResult = {
   ok?: boolean;
   harvested_plots?: number[];
   rewards?: Record<string, number>;
+  crop_harvests?: CropHarvestEntry[];
 };
 
 function parsePlotIndices(spec: string): number[] | null {
@@ -73,6 +81,7 @@ export async function execute(message: Message): Promise<void> {
   const res = data as HarvestResult | null;
   const harvestedPlots = res?.harvested_plots ?? [];
   const rewards = res?.rewards ?? {};
+  const cropHarvests = res?.crop_harvests ?? [];
 
   if (harvestedPlots.length === 0) {
     await message.reply(
@@ -82,7 +91,26 @@ export async function execute(message: Message): Promise<void> {
   }
 
   const rewardLines: string[] = [];
+  const weightedCodes = new Set(cropHarvests.map((c) => c.item_code));
+
+  // Hiển thị chi tiết từng cây có cân nặng
+  for (const crop of cropHarvests) {
+    const itemDef = await getItemByCode(crop.item_code);
+    const formatted = formatItemName(
+      itemDef?.name ?? crop.item_code,
+      itemDef?.rarity
+    );
+    const ratio =
+      crop.base_kg > 0 ? (crop.weight_kg / crop.base_kg).toFixed(2) : "1.00";
+    const bigTag = Number(ratio) >= 1.5 ? " 🔥" : "";
+    rewardLines.push(
+      `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}`
+    );
+  }
+
+  // Hiển thị các vật phẩm thường không có kg (nếu có)
   for (const [itemCode, qty] of Object.entries(rewards)) {
+    if (weightedCodes.has(itemCode)) continue;
     const itemDef = await getItemByCode(itemCode);
     const formatted = formatItemName(
       itemDef?.name ?? itemCode,
