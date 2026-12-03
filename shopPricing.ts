@@ -58,8 +58,7 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
       .select(
         "code, name, rarity, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
       )
-      .eq("is_active", true)
-      .order("name", { ascending: true }),
+      .eq("is_active", true),
   ]);
 
   const config: ShopConfig = {
@@ -101,7 +100,13 @@ export async function getShopSnapshot(): Promise<ShopSnapshot> {
         canSell,
       };
     })
-    .filter((it) => it.canBuy || it.canSell);
+    .filter((it) => it.canBuy || it.canSell)
+    .sort((a, b) =>
+      a.code.localeCompare(b.code, "en", {
+        numeric: true,
+        sensitivity: "base",
+      })
+    );
 
   // Chọn ngẫu nhiên randomItemCount món ổn định trong suốt cycleId hiện tại
   const shuffled = [...tradableItems].sort((a, b) => {
