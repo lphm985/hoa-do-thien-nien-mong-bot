@@ -17,15 +17,33 @@ type DiscordItemRow = {
   is_active: boolean;
 };
 
-const ANSI_RESET = "\u001b[0m";
-
-const RARITY_ANSI_MAP: Record<string, string> = {
-  "thường": "\u001b[1;37m",        // Trắng
-  "hiếm": "\u001b[1;32m",          // Xanh lá
-  "tinh anh": "\u001b[1;34m",      // Xanh dương
-  "sử thi": "\u001b[1;35m",        // Tím
-  "truyền thuyết": "\u001b[1;33m", // Vàng
+const RARITY_DOT_MAP: Record<string, string> = {
+  "thường": "⚪",        // Trắng
+  "hiếm": "🟢",          // Xanh lá
+  "tinh anh": "🔵",      // Xanh dương
+  "sử thi": "🟣",        // Tím
+  "truyền thuyết": "🟡", // Vàng
 };
+
+const RARITY_EMBED_COLOR_MAP: Record<string, number> = {
+  "thường": 0xe2e8f0,        // Trắng
+  "hiếm": 0x22c55e,          // Xanh lá
+  "tinh anh": 0x3b82f6,      // Xanh dương
+  "sử thi": 0xa855f7,        // Tím
+  "truyền thuyết": 0xf59e0b, // Vàng
+};
+
+export function formatItemName(name: string, rarity?: string | null): string {
+  const key = (rarity ?? "thường").trim().toLowerCase();
+  const dot = RARITY_DOT_MAP[key] ?? "⚪";
+  return `${dot} **${name}**`;
+}
+
+export function getRarityEmbedColor(rarity?: string | null): number {
+  const key = (rarity ?? "thường").trim().toLowerCase();
+  return RARITY_EMBED_COLOR_MAP[key] ?? 0x38bdf8;
+}
+
 
 export function colorizeItemName(name: string, rarity?: string | null): string {
   const key = (rarity ?? "thường").trim().toLowerCase();
