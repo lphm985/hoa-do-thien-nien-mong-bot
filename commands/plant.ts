@@ -40,7 +40,6 @@ type PlantResult = {
   grow_seconds?: number;
 };
 
-// Phân tích chuỗi STT ruộng hỗ trợ cả chuỗi (1-4) và ngắt quãng (1,3,5)
 function parsePlotIndices(spec: string): number[] | null {
   const cleaned = spec.replace(/\s+/g, "");
   if (!/^[0-9,-]+$/.test(cleaned)) return null;
@@ -87,6 +86,21 @@ function formatDuration(seconds: number): string {
   return `${sec}s`;
 }
 
+async function getPlotUnlockPreviewCost(targetPlotIndex: number): Promise<number> {
+  const { data: cfg } = await supabase
+    .from("discord_sink_config")
+    .select("plot_base_cost, plot_multiplier, plot_free_slots")
+    .eq("id", 1)
+    .maybeSingle();
+
+  const baseCost = Number(cfg?.plot_base_cost ?? 2000);
+  const multiplier = Number(cfg?.plot_multiplier ?? 2.2);
+  const freeSlots = Number(cfg?.plot_free_slots ?? 2);
+  const step = Math.max(0, targetPlotIndex - freeSlots - 1);
+
+  return Math.max(1, Math.round(baseCost * Math.pow(multiplier, step)));
+}
+
 async function getUserFarmState(discordId: string): Promise<{
   unlockedPlots: number;
   plotsMap: Map<number, PlotRow>;
@@ -126,7 +140,7 @@ export async function execute(message: Message): Promise<void> {
     .replace(/^!(plant|farm)\b/i, "")
     .trim();
 
-  // 1. Gõ !plant -> Hiện lưới icon mỗi hàng đúng 10 ô, đủ 10 ô xuống hàng tiếp theo
+  // 1. Gõ !plant -> Hiện lưới icon mỗi hàng đúng 10 ô
   if (!rawArgs) {
     const { unlockedPlots, plotsMap } = await getUserFarmState(
       message.author.id
@@ -149,7 +163,10 @@ export async function execute(message: Message): Promise<void> {
       gridLines.push(`**#${rowStart}–#${rowEnd}:** ${rowIcons.join("")}`);
     }
 
-    const nextCost = unlockedPlots < MAX_PLOTS ? unlockedPlots * 100 : null;
+    const nextCost =
+      unlockedPlots < MAX_PLOTS
+        ? await getPlotUnlockPreviewCost(unlockedPlots + 1)
+        : null;
     const footerHint = nextCost
       ? `Đã mở ${unlockedPlots}/${MAX_PLOTS} ô • Mở ô #${unlockedPlots + 1}: !plant unlock (${nextCost} điểm)`
       : `Đã mở tối đa ${MAX_PLOTS}/${MAX_PLOTS} ô ruộng`;
@@ -178,17 +195,20 @@ export async function execute(message: Message): Promise<void> {
     await message.reply({ embeds: [embed] });
     return;
   }
+
   // 2. Mở khóa mảnh ruộng (!plant unlock hoặc !plant unlock 3-5 hoặc !plant unlock 3,5)
   const unlockMatch = rawArgs.match(/^unlock(?:\s+(.+))?$/i);
   if (unlockMatch) {
     const specArg = unlockMatch[1]?.trim();
 
-    // Không ghi số ô -> mở 1 ô kế tiếp như cũ
     if (!specArg) {
-      const { data, error } = await supabase.rpc("unlock_farm_plot_exponential", {
-        p_discord_id: message.author.id,
-        p_max_plots: MAX_PLOTS,
-      });
+      const { data, error } = await supabase.rpc(
+        "unlock_farm_plot_exponential",
+        {
+          p_discord_id: message.author.id,
+          p_max_plots: MAX_PLOTS,
+        }
+      );
 
       if (error) {
         console.error("Lỗi mở khóa ruộng:", error);
@@ -220,7 +240,6 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    // Có nhập định dạng STT (vd: 3-5, 1,3,5, 1-3,6)
     const targetIndices = parsePlotIndices(specArg);
     if (!targetIndices || targetIndices.length === 0) {
       await message.reply(
@@ -229,21 +248,27 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    const { data, error } = await supabase.rpc("unlock_farm_plot_exponential", {
-      p_discord_id: message.author.id,
-      p_target_plots: targetIndices,
-      p_max_plots: MAX_PLOTS,
-    });
+    const { data, error } = await supabase.rpc(
+      "unlock_farm_plot_exponential",
+      {
+        p_discord_id: message.author.id,
+        p_target_plots: targetIndices,
+        p_max_plots: MAX_PLOTS,
+      }
+    );
 
     if (error) {
       console.error("Lỗi mở khóa nhiều ô ruộng:", error);
-      await message.reply("Có lỗi khi mở khóa các mảnh ruộng, thử lại sau nhé.");
+      await message.reply(
+        "Có lỗi khi mở khóa các mảnh ruộng, thử lại sau nhé."
+      );
       return;
     }
 
     const res = data as {
       ok?: boolean;
       reason?: string;
+      unlocked?: number;
       unlocked_plots?: number[];
       new_total_unlocked?: number;
       total_cost?: number;
@@ -251,6 +276,7 @@ export async function execute(message: Message): Promise<void> {
       remaining_points?: number;
       expected_next?: number;
       max_plots?: number;
+      target_plots?: number[];
     } | null;
 
     if (!res?.ok) {
@@ -288,7 +314,6 @@ export async function execute(message: Message): Promise<void> {
     );
     return;
   }
-  
 
   // 3. Kiểm tra chi tiết 1 ô ruộng (!plant info <stt> hoặc !plant <stt>)
   const infoMatch = rawArgs.match(/^(?:info\s+)?(\d+)$/i);
@@ -305,7 +330,7 @@ export async function execute(message: Message): Promise<void> {
       message.author.id
     );
     if (plotIndex > unlockedPlots) {
-      const unlockCost = (plotIndex - 1) * 100;
+      const unlockCost = await getPlotUnlockPreviewCost(plotIndex);
       await message.reply(
         `🔒 **Ô ruộng #${plotIndex}** hiện **chưa mở khóa** (giá mở ô này là **${unlockCost}** điểm).`
       );
