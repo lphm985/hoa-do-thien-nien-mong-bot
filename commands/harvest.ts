@@ -1,12 +1,13 @@
 import type { Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import { getItemByCode } from "../items.js";
+import { colorizeItemName, getItemByCode, wrapAnsiBlock } from "../items.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
   name: "harvest",
   command: "!harvest [stt]",
-  description: "Thu hoạch nông sản trên các ô ruộng đã chín (vd: !harvest hoặc !harvest 1-3,5).",
+  description:
+    "Thu hoạch nông sản trên các ô ruộng đã chín (vd: !harvest hoặc !harvest 1-3,5).",
 };
 
 type HarvestResult = {
@@ -25,7 +26,13 @@ function parsePlotIndices(spec: string): number[] | null {
       const [a, b] = seg.split("-");
       const start = Number.parseInt(a, 10);
       const end = Number.parseInt(b, 10);
-      if (Number.isNaN(start) || Number.isNaN(end) || start < 1 || end < start || end > 50) {
+      if (
+        Number.isNaN(start) ||
+        Number.isNaN(end) ||
+        start < 1 ||
+        end < start ||
+        end > 50
+      ) {
         return null;
       }
       for (let i = start; i <= end; i++) result.add(i);
@@ -74,14 +81,18 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  const rewardLines: string[] = [];
+  const ansiLines: string[] = [];
   for (const [itemCode, qty] of Object.entries(rewards)) {
     const itemDef = await getItemByCode(itemCode);
-    rewardLines.push(`• **x${qty} ${itemDef?.name ?? itemCode}**`);
+    const coloredName = colorizeItemName(
+      itemDef?.name ?? itemCode,
+      itemDef?.rarity
+    );
+    ansiLines.push(`• x${qty} ${coloredName}`);
   }
 
   await message.reply(
     `🌾 Thu hoạch thành công các ô: **${harvestedPlots.map((n) => `#${n}`).join(", ")}**!\n` +
-      `Nông sản nhận được vào kho:\n${rewardLines.join("\n")}`
+      `Nông sản nhận được vào kho:\n${wrapAnsiBlock(ansiLines)}`
   );
 }
