@@ -1,6 +1,6 @@
 import type { Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import { colorizeItemName, getItemByCode, wrapAnsiBlock } from "../items.js";
+import { formatItemName, getItemByCode } from "../items.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -81,18 +81,18 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  const ansiLines: string[] = [];
+  const rewardLines: string[] = [];
   for (const [itemCode, qty] of Object.entries(rewards)) {
     const itemDef = await getItemByCode(itemCode);
-    const coloredName = colorizeItemName(
+    const formatted = formatItemName(
       itemDef?.name ?? itemCode,
       itemDef?.rarity
     );
-    ansiLines.push(`• x${qty} ${coloredName}`);
+    rewardLines.push(`• \`x${qty}\` ${formatted}`);
   }
 
   await message.reply(
     `🌾 Thu hoạch thành công các ô: **${harvestedPlots.map((n) => `#${n}`).join(", ")}**!\n` +
-      `Nông sản nhận được vào kho:\n${wrapAnsiBlock(ansiLines)}`
+      `Nông sản nhận được vào kho:\n${rewardLines.join("\n")}`
   );
 }
