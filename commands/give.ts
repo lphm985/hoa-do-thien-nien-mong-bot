@@ -1,12 +1,16 @@
 import type { Message } from "discord.js";
-import { findItemByCodeOrName } from "../items.js";
+import {
+  colorizeItemName,
+  findItemByCodeOrName,
+  wrapAnsiBlock,
+} from "../items.js";
 import { supabase } from "../supabase.js";
+
 export const commandInfo = {
   name: "give",
   command: "!give @user <item> [sl]",
   description: "Tặng vật phẩm từ kho của bạn cho người khác.",
 };
-// Đổi: export async function handleGiveCommand -> export async function execute
 
 type TransferResult = {
   ok?: boolean;
@@ -43,7 +47,9 @@ export async function execute(message: Message): Promise<void> {
     .trim();
 
   if (!withoutCmd) {
-    await message.reply("Bạn chưa nhập vật phẩm muốn tặng. Ví dụ: `!give @ten linh_huong 1`");
+    await message.reply(
+      "Bạn chưa nhập vật phẩm muốn tặng. Ví dụ: `!give @ten linh_huong 1`"
+    );
     return;
   }
 
@@ -91,7 +97,11 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  const coloredName = colorizeItemName(itemDef.name, itemDef.rarity);
+
   await message.reply(
-    `🎁 <@${message.author.id}> đã tặng **x${quantity} ${itemDef.name}** *[${itemDef.rarity}]* cho <@${targetUser.id}>!\nKho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
+    `🎁 <@${message.author.id}> đã tặng vật phẩm cho <@${targetUser.id}>!\n` +
+      wrapAnsiBlock([`x${quantity} ${coloredName}`]) +
+      `\nKho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
   );
 }
