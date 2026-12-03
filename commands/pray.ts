@@ -1,10 +1,9 @@
 import type { Message } from "discord.js";
 import { COOLDOWN_SECONDS, supabase } from "../supabase.js";
 import {
-  colorizeItemName,
+  formatItemName,
   grantItemToUser,
   rollPrayItemDrop,
-  wrapAnsiBlock,
 } from "../items.js";
 
 export const commandInfo = {
@@ -103,13 +102,7 @@ export async function execute(message: Message): Promise<void> {
         1
       );
       if (granted.ok) {
-        const coloredName = colorizeItemName(
-          droppedItem.name,
-          droppedItem.rarity
-        );
-        dropText = `\n🎁 Nhận được vật phẩm:\n${wrapAnsiBlock([
-          `${coloredName} — Tổng trong kho: x${granted.newQuantity}`,
-        ])}`;
+        dropText = `\n🎁 Nhận được vật phẩm: ${formatItemName(droppedItem.name, droppedItem.rarity)} — Tổng trong kho: **x${granted.newQuantity}**`;
       }
     }
 
@@ -166,13 +159,7 @@ export async function execute(message: Message): Promise<void> {
   if (droppedItem) {
     const granted = await grantItemToUser(targetUser.id, droppedItem.code, 1);
     if (granted.ok) {
-      const coloredName = colorizeItemName(
-        droppedItem.name,
-        droppedItem.rarity
-      );
-      dropText = `\n🎁 <@${targetUser.id}> nhận được vật phẩm:\n${wrapAnsiBlock([
-        `${coloredName} — Tổng trong kho: x${granted.newQuantity}`,
-      ])}`;
+      dropText = `\n🎁 <@${targetUser.id}> nhận được vật phẩm: ${formatItemName(droppedItem.name, droppedItem.rarity)} — Tổng trong kho: **x${granted.newQuantity}**`;
     }
   }
 
