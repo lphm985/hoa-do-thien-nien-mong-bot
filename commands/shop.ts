@@ -1,15 +1,148 @@
-import { EmbedBuilder, type Message } from "discord.js";
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ComponentType,
+  EmbedBuilder,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  type Message,
+} from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import { findItemByCodeOrName } from "../items.js";
-import { getShopSnapshot } from "../shopPricing.js";
+import { getShopSnapshot, type ShopItemPricing } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
+
+const ITEMS_PER_PAGE = 10;
 
 export const commandInfo: CommandMeta = {
   name: "shop",
-  command: "!shop [buy <món> [sl] | sell <món> [sl]]",
+  command: "!shop [trang | từ_khóa | buy <món> [sl] | sell <món> [sl]]",
   description:
-    "Xem bảng giá shop biến động theo chu kỳ, mua vật phẩm bằng điểm hoặc bán vật phẩm lấy điểm.",
+    "Xem bảng giá shop xếp theo code (A-Z, 1-9), chia 10 món/trang, hỗ trợ thanh tìm kiếm, mua và bán vật phẩm.",
 };
+
+function normalizeSearch(text: string): string {
+  return text.normalize("NFC").trim().toLowerCase();
+}
+
+function filterShopItems(
+  items: ShopItemPricing[],
+  keyword: string
+): ShopItemPricing[] {
+  const q = normalizeSearch(keyword);
+  if (!q) return items;
+  return items.filter(
+    (it) =>
+      normalizeSearch(it.name).includes(q) ||
+      normalizeSearch(it.code).includes(q)
+  );
+}
+
+function buildShopView(params: {
+  allItems: ShopItemPricing[];
+  userPoints: number;
+  page: number;
+  searchQuery: string;
+  botAvatarUrl?: string;
+  disabled?: boolean;
+}): {
+  embed: EmbedBuilder;
+  components: ActionRowBuilder<ButtonBuilder>[];
+  safePage: number;
+} {
+  const filtered = filterShopItems(params.allItems, params.searchQuery);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ITEMS_PER_PAGE));
+  const safePage = Math.min(Math.max(1, params.page), totalPages);
+  const startIdx = (safePage - 1) * ITEMS_PER_PAGE;
+  const pageItems = filtered.slice(startIdx, startIdx + ITEMS_PER_PAGE);
+
+  const descLines = [`Điểm của bạn: **${params.userPoints}**`];
+  if (params.searchQuery.trim()) {
+    descLines.push(
+      `🔍 Tìm kiếm: **${params.searchQuery.trim()}** (${filtered.length} kết quả)`
+    );
+  }
+
+  const embed = new EmbedBuilder()
+    .setColor(0xf59e0b)
+    .setTitle("Cửa Hàng — Hoạ Đồ Thiên Niên Mộng")
+    .setDescription(descLines.join("\n"))
+    .setFooter({
+      text: `Trang ${safePage}/${totalPages} (${filtered.length} vật phẩm) • Mua: !shop buy <tên> [sl] • Bán: !shop sell <tên> [sl]`,
+      iconURL: params.botAvatarUrl,
+    })
+    .setTimestamp();
+
+  if (pageItems.length === 0) {
+    embed.addFields({
+      name: "Trống",
+      value: params.searchQuery.trim()
+        ? `Không tìm thấy vật phẩm nào khớp với từ khóa "${params.searchQuery.trim()}".`
+        : "Chưa có vật phẩm nào được mở giao dịch trong shop.",
+    });
+  } else {
+    const blocks = pageItems.map((it) => {
+      const buyPart = it.canBuy ? `Mua: **${it.buyPrice}**` : "Mua: *Tắt*";
+      const sellPart = it.canSell ? `Bán: **${it.sellPrice}**` : "Bán: *Tắt*";
+      const trend =
+        it.changePercent > 0
+          ? ` • 📈 **+${it.changePercent}%**`
+          : it.changePercent < 0
+            ? ` • 📉 **${it.changePercent}%**`
+            : "";
+      return `**${it.name}** (\`${it.code}\`)\n${buyPart} | ${sellPart}${trend}`;
+    });
+
+    embed.addFields({
+      name: `Danh sách vật phẩm (Trang ${safePage}/${totalPages})`,
+      value: blocks.join("\n\n"),
+      inline: false,
+    });
+  }
+
+  const isDisabled = Boolean(params.disabled);
+
+  const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId("shop_prev")
+      .setLabel("◀ Trước")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isDisabled || safePage <= 1),
+    new ButtonBuilder()
+      .setCustomId("shop_page_info")
+      .setLabel(`${safePage}/${totalPages}`)
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(true),
+    new ButtonBuilder()
+      .setCustomId("shop_next")
+      .setLabel("Sau ▶")
+      .setStyle(ButtonStyle.Secondary)
+      .setDisabled(isDisabled || safePage >= totalPages),
+    new ButtonBuilder()
+      .setCustomId("shop_search")
+      .setLabel("🔍 Tìm kiếm")
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(isDisabled)
+  );
+
+  if (params.searchQuery.trim()) {
+    row.addComponents(
+      new ButtonBuilder()
+        .setCustomId("shop_clear_search")
+        .setLabel("✖ Xóa lọc")
+        .setStyle(ButtonStyle.Danger)
+        .setDisabled(isDisabled)
+    );
+  }
+
+  return {
+    embed,
+    components: [row],
+    safePage,
+  };
+}
 
 export async function execute(message: Message): Promise<void> {
   const rawArgs = message.content
@@ -144,7 +277,18 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 3. Xem bảng shop: !shop
+  // 3. Xem bảng shop (hỗ trợ !shop, !shop 2, !shop <từ_khóa>, !shop search <từ_khóa>)
+  let currentPage = 1;
+  let searchQuery = "";
+
+  if (/^\d+$/.test(rawArgs)) {
+    currentPage = Math.max(1, Number.parseInt(rawArgs, 10));
+  } else if (/^search\s+/i.test(rawArgs)) {
+    searchQuery = rawArgs.replace(/^search\s+/i, "").trim();
+  } else if (rawArgs) {
+    searchQuery = rawArgs;
+  }
+
   const { data: statsRow } = await supabase
     .from("discord_pray_stats")
     .select("pray_points")
@@ -152,41 +296,156 @@ export async function execute(message: Message): Promise<void> {
     .maybeSingle();
 
   const userPoints = statsRow?.pray_points ?? 0;
+  const botAvatarUrl = message.client.user?.displayAvatarURL();
 
-  const embed = new EmbedBuilder()
-    .setColor(0xf59e0b)
-    .setTitle("Cửa Hàng — Hoạ Đồ Thiên Niên Mộng")
-    .setDescription(`Điểm của bạn: **${userPoints}**`)
-    .setFooter({
-      text: "Mua: !shop buy <tên> [sl] • Bán: !shop sell <tên> [sl]",
-      iconURL: message.client.user?.displayAvatarURL(),
-    })
-    .setTimestamp();
+  const initialView = buildShopView({
+    allItems: snapshot.items,
+    userPoints,
+    page: currentPage,
+    searchQuery,
+    botAvatarUrl,
+  });
+  currentPage = initialView.safePage;
 
-  if (snapshot.items.length === 0) {
-    embed.addFields({
-      name: "Trống",
-      value: "Chưa có vật phẩm nào được mở giao dịch trong shop.",
-    });
-  } else {
-    const blocks = snapshot.items.slice(0, 20).map((it) => {
-      const buyPart = it.canBuy ? `Mua: **${it.buyPrice}**` : "Mua: *Tắt*";
-      const sellPart = it.canSell ? `Bán: **${it.sellPrice}**` : "Bán: *Tắt*";
-      const trend =
-        it.changePercent > 0
-          ? ` • 📈 **+${it.changePercent}%**`
-          : it.changePercent < 0
-            ? ` • 📉 **${it.changePercent}%**`
-            : "";
-      return `**${it.name}**\n${buyPart} | ${sellPart}${trend}`;
-    });
+  const sentMessage = await message.reply({
+    embeds: [initialView.embed],
+    components: initialView.components,
+  });
 
-    embed.addFields({
-      name: "Danh sách vật phẩm",
-      value: blocks.join("\n\n"),
-      inline: false,
-    });
-  }
+  const collector = sentMessage.createMessageComponentCollector({
+    componentType: ComponentType.Button,
+    time: 120_000,
+  });
 
-  await message.reply({ embeds: [embed] });
+  collector.on("collect", async (interaction) => {
+    if (interaction.user.id !== message.author.id) {
+      await interaction.reply({
+        content: "Bảng shop này đang được mở bởi người khác. Hãy gõ `!shop` để mở bảng riêng của bạn.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    if (interaction.customId === "shop_prev") {
+      currentPage = Math.max(1, currentPage - 1);
+      const view = buildShopView({
+        allItems: snapshot.items,
+        userPoints,
+        page: currentPage,
+        searchQuery,
+        botAvatarUrl,
+      });
+      currentPage = view.safePage;
+      await interaction.update({
+        embeds: [view.embed],
+        components: view.components,
+      });
+      return;
+    }
+
+    if (interaction.customId === "shop_next") {
+      currentPage += 1;
+      const view = buildShopView({
+        allItems: snapshot.items,
+        userPoints,
+        page: currentPage,
+        searchQuery,
+        botAvatarUrl,
+      });
+      currentPage = view.safePage;
+      await interaction.update({
+        embeds: [view.embed],
+        components: view.components,
+      });
+      return;
+    }
+
+    if (interaction.customId === "shop_clear_search") {
+      searchQuery = "";
+      currentPage = 1;
+      const view = buildShopView({
+        allItems: snapshot.items,
+        userPoints,
+        page: currentPage,
+        searchQuery,
+        botAvatarUrl,
+      });
+      currentPage = view.safePage;
+      await interaction.update({
+        embeds: [view.embed],
+        components: view.components,
+      });
+      return;
+    }
+
+    if (interaction.customId === "shop_search") {
+      const modalId = `shop_search_modal_${interaction.id}`;
+      const modal = new ModalBuilder()
+        .setCustomId(modalId)
+        .setTitle("Tìm kiếm vật phẩm trong Shop");
+
+      const keywordInput = new TextInputBuilder()
+        .setCustomId("search_keyword")
+        .setLabel("Nhập tên vật phẩm hoặc mã (code)")
+        .setPlaceholder("Ví dụ: linh thảo, seed1...")
+        .setStyle(TextInputStyle.Short)
+        .setRequired(false)
+        .setValue(searchQuery);
+
+      modal.addComponents(
+        new ActionRowBuilder<TextInputBuilder>().addComponents(keywordInput)
+      );
+
+      await interaction.showModal(modal);
+
+      try {
+        const modalSubmit = await interaction.awaitModalSubmit({
+          time: 60_000,
+          filter: (i) =>
+            i.customId === modalId && i.user.id === message.author.id,
+        });
+
+        searchQuery = modalSubmit.fields
+          .getTextInputValue("search_keyword")
+          .trim();
+        currentPage = 1;
+
+        const view = buildShopView({
+          allItems: snapshot.items,
+          userPoints,
+          page: currentPage,
+          searchQuery,
+          botAvatarUrl,
+        });
+        currentPage = view.safePage;
+
+        await modalSubmit.deferUpdate();
+        await sentMessage.edit({
+          embeds: [view.embed],
+          components: view.components,
+        });
+      } catch {
+        // Người dùng đóng popup tìm kiếm mà không bấm Gửi
+      }
+    }
+  });
+
+  collector.on("end", async () => {
+    try {
+      const disabledView = buildShopView({
+        allItems: snapshot.items,
+        userPoints,
+        page: currentPage,
+        searchQuery,
+        botAvatarUrl,
+        disabled: true,
+      });
+      await sentMessage.edit({
+        embeds: [disabledView.embed],
+        components: disabledView.components,
+      });
+    } catch {
+      // Bỏ qua nếu tin nhắn đã bị xóa
+    }
+  });
 }
