@@ -1,12 +1,9 @@
 import type { Message } from "discord.js";
-import {
-  colorizeItemName,
-  findItemByCodeOrName,
-  wrapAnsiBlock,
-} from "../items.js";
+import type { CommandMeta } from "../commandLoader.js";
+import { findItemByCodeOrName, formatItemName } from "../items.js";
 import { supabase } from "../supabase.js";
 
-export const commandInfo = {
+export const commandInfo: CommandMeta = {
   name: "give",
   command: "!give @user <item> [sl]",
   description: "Tặng vật phẩm từ kho của bạn cho người khác.",
@@ -72,6 +69,8 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  const formattedItem = formatItemName(itemDef.name, itemDef.rarity);
+
   const { data, error } = await supabase.rpc("transfer_user_item", {
     p_sender_id: message.author.id,
     p_receiver_id: targetUser.id,
@@ -89,7 +88,7 @@ export async function execute(message: Message): Promise<void> {
   if (!res?.ok) {
     if (res?.reason === "insufficient_item") {
       await message.reply(
-        `Bạn không đủ **${itemDef.name}** (hiện có **x${res.current_qty ?? 0}**, cần **x${quantity}**).`
+        `Bạn không đủ ${formattedItem} (hiện có **x${res.current_qty ?? 0}**, cần **x${quantity}**).`
       );
       return;
     }
@@ -97,9 +96,8 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  const coloredName = colorizeItemName(itemDef.name, itemDef.rarity);
-
   await message.reply(
-  `🎁 <@${message.author.id}> đã tặng **x${quantity}** ${formatItemName(itemDef.name, itemDef.rarity)} cho <@${targetUser.id}>!\nKho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
-);
+    `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} cho <@${targetUser.id}>!\n` +
+      `Kho của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
+  );
 }
