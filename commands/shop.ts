@@ -5,12 +5,17 @@ import {
   ComponentType,
   EmbedBuilder,
   ModalBuilder,
+  StringSelectMenuBuilder,
   TextInputBuilder,
   TextInputStyle,
   type Message,
 } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import { findItemByCodeOrName, formatItemName } from "../items.js";
+import {
+  calcWeightedPrice,
+  findItemByCodeOrName,
+  formatItemName,
+} from "../items.js";
 import { getShopSnapshot, type ShopItemPricing } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
@@ -18,9 +23,15 @@ const ITEMS_PER_PAGE = 10;
 
 export const commandInfo: CommandMeta = {
   name: "shop",
-  command: "!shop [trang | từ_khóa | buy <món> [sl] | sell <món> [sl]]",
+  command: "!shop [trang | từ_khóa | buy <món> [sl] | sell <món> [kg|all] [sl]]",
   description:
-    "Xem bảng giá shop xếp theo code (A-Z, 1-9), chia 10 món/trang, hỗ trợ thanh tìm kiếm, mua và bán vật phẩm.",
+    "Xem bảng giá shop, mua vật phẩm hoặc bán nông sản theo đúng cân nặng.",
+};
+
+type UserCropRow = {
+  weight_kg: number;
+  mutation: string;
+  quantity: number;
 };
 
 function normalizeSearch(text: string): string {
@@ -70,7 +81,7 @@ function buildShopView(params: {
     .setTitle("Cửa Hàng — Hoạ Đồ Thiên Niên Mộng")
     .setDescription(descLines.join("\n"))
     .setFooter({
-      text: `Trang ${safePage}/${totalPages} (${filtered.length} vật phẩm) • Mua: !shop buy <tên> [sl] • Bán: !shop sell <tên> [sl]`,
+      text: `Trang ${safePage}/${totalPages} (${filtered.length} món) • Mua: !shop buy <tên> [sl] • Bán: !shop sell <tên> [kg|all]`,
       iconURL: params.botAvatarUrl,
     })
     .setTimestamp();
@@ -85,7 +96,10 @@ function buildShopView(params: {
   } else {
     const blocks = pageItems.map((it) => {
       const buyPart = it.canBuy ? `Mua: **${it.buyPrice}**` : "Mua: *Tắt*";
-      const sellPart = it.canSell ? `Bán: **${it.sellPrice}**` : "Bán: *Tắt*";
+      const kgNote = it.baseKg > 0 ? ` / ${it.baseKg}kg` : "";
+      const sellPart = it.canSell
+        ? `Bán: **${it.sellPrice}**${kgNote}`
+        : "Bán: *Tắt*";
       const trend =
         it.changePercent > 0
           ? ` • 📈 **+${it.changePercent}%**`
@@ -141,6 +155,43 @@ function buildShopView(params: {
     embed,
     components: [row],
     safePage,
+  };
+}
+
+function parseSellArgs(rest: string): {
+  query: string;
+  sellAll: boolean;
+  weightKg: number | null;
+  qty: number;
+} {
+  const tokens = rest.trim().split(/\s+/).filter(Boolean);
+  let sellAll = false;
+  let weightKg: number | null = null;
+  let qty = 1;
+
+  if (tokens.length > 1 && tokens[tokens.length - 1].toLowerCase() === "all") {
+    sellAll = true;
+    tokens.pop();
+  } else {
+    if (tokens.length > 1 && /^\d+$/.test(tokens[tokens.length - 1])) {
+      qty = Math.max(1, Number.parseInt(tokens.pop()!, 10));
+    }
+    if (
+      tokens.length > 1 &&
+      /^(\d+(?:[.,]\d+)?)kg$/i.test(tokens[tokens.length - 1])
+    ) {
+      const m = tokens.pop()!.match(/^(\d+(?:[.,]\d+)?)kg$/i);
+      if (m) {
+        weightKg = Math.round(Number(m[1].replace(",", ".")) * 10) / 10;
+      }
+    }
+  }
+
+  return {
+    query: tokens.join(" ").trim(),
+    sellAll,
+    weightKg,
+    qty,
   };
 }
 
@@ -206,21 +257,17 @@ export async function execute(message: Message): Promise<void> {
     }
 
     await message.reply(
-      `🛒 Đã mua **x${qty}** ${formatItemName(shopItem.name, shopItem.rarity)} với giá **${shopItem.buyPrice}** điểm/món (tổng: **${res.total_cost}** điểm).\n` +
+      `🛒 Đã mua \`x${qty}\` ${formatItemName(shopItem.name, shopItem.rarity)} với giá **${shopItem.buyPrice}** điểm/món (tổng: **${res.total_cost}** điểm).\n` +
         `Trong kho hiện có: **x${res.new_quantity}** • Điểm còn lại: **${res.remaining_points}**.`
     );
     return;
   }
 
-  // 2. Bán vật phẩm: !shop sell <tên_hoặc_mã> [số_lượng]
+  // 2. Bán vật phẩm: !shop sell <tên_hoặc_mã> [kg | all] [số_lượng]
   const sellMatch = rawArgs.match(/^sell\s+(.+)$/i);
   if (sellMatch) {
-    const rest = sellMatch[1].trim();
-    const qtyMatch = rest.match(/^(.*?)\s+(\d+)$/);
-    const query = (qtyMatch ? qtyMatch[1] : rest).trim();
-    const qty = qtyMatch ? Math.max(1, Number.parseInt(qtyMatch[2], 10)) : 1;
-
-    const itemDef = await findItemByCodeOrName(query);
+    const parsedSell = parseSellArgs(sellMatch[1]);
+    const itemDef = await findItemByCodeOrName(parsedSell.query);
     const shopItem = itemDef
       ? snapshot.items.find((i) => i.code === itemDef.code)
       : undefined;
@@ -232,15 +279,264 @@ export async function execute(message: Message): Promise<void> {
       shopItem.sellPrice <= 0
     ) {
       await message.reply(
-        `Shop hiện không thu mua vật phẩm \`${query}\`.`
+        `Shop hiện không thu mua vật phẩm \`${parsedSell.query}\`.`
       );
       return;
     }
 
+    const formattedItem = formatItemName(shopItem.name, shopItem.rarity);
+
+    // Nhánh 2A: Nông sản có cân nặng (baseKg > 0)
+    if (itemDef.baseKg > 0) {
+      // Bán sạch toàn bộ (!shop sell <cây> all)
+      if (parsedSell.sellAll) {
+        const { data, error } = await supabase.rpc("shop_sell_all_crops", {
+          p_discord_id: message.author.id,
+          p_item_code: shopItem.code,
+          p_unit_base_sell_price: shopItem.sellPrice,
+        });
+
+        if (error) {
+          console.error("Lỗi bán all crop:", error);
+          await message.reply("Có lỗi khi bán nông sản, thử lại sau nhé.");
+          return;
+        }
+
+        const res = data as {
+          ok?: boolean;
+          reason?: string;
+          total_quantity?: number;
+          total_gain?: number;
+          remaining_points?: number;
+        } | null;
+
+        if (!res?.ok) {
+          await message.reply(
+            `Bạn không có ${formattedItem} nào trong kho để bán.`
+          );
+          return;
+        }
+
+        await message.reply(
+          `💰 Đã bán toàn bộ \`x${res.total_quantity}\` ${formattedItem} (nhận **+${res.total_gain}** điểm).\n` +
+            `Tổng điểm hiện tại: **${res.remaining_points}**.`
+        );
+        return;
+      }
+
+      // Nếu chỉ định sẵn số kg (!shop sell <cây> 12.5kg [sl])
+      if (parsedSell.weightKg !== null) {
+        const { data, error } = await supabase.rpc("shop_sell_crop", {
+          p_discord_id: message.author.id,
+          p_item_code: shopItem.code,
+          p_weight_kg: parsedSell.weightKg,
+          p_mutation: "",
+          p_quantity: parsedSell.qty,
+          p_unit_base_sell_price: shopItem.sellPrice,
+        });
+
+        if (error) {
+          console.error("Lỗi bán crop theo kg:", error);
+          await message.reply("Có lỗi khi bán nông sản, thử lại sau nhé.");
+          return;
+        }
+
+        const res = data as {
+          ok?: boolean;
+          reason?: string;
+          current_quantity?: number;
+          unit_price?: number;
+          total_gain?: number;
+          remaining_quantity?: number;
+          remaining_points?: number;
+        } | null;
+
+        if (!res?.ok) {
+          await message.reply(
+            `Bạn không đủ \`${parsedSell.weightKg}kg\` ${formattedItem} (hiện có **x${res?.current_quantity ?? 0}**, cần **x${parsedSell.qty}**).`
+          );
+          return;
+        }
+
+        await message.reply(
+          `💰 Đã bán \`x${parsedSell.qty}\` ${formattedItem} (**${parsedSell.weightKg}kg**) với giá **${res.unit_price}** điểm/cây (nhận **+${res.total_gain}** điểm).\n` +
+            `Mức ${parsedSell.weightKg}kg còn: **x${res.remaining_quantity}** • Tổng điểm: **${res.remaining_points}**.`
+        );
+        return;
+      }
+
+      // Không nhập kg -> lấy danh sách các mức kg đang sở hữu
+      const { data: cropRowsData } = await supabase
+        .from("discord_user_crops")
+        .select("weight_kg, mutation, quantity")
+        .eq("discord_id", message.author.id)
+        .eq("item_code", shopItem.code)
+        .gte("quantity", parsedSell.qty)
+        .order("weight_kg", { ascending: false });
+
+      const cropRows = (cropRowsData ?? []) as UserCropRow[];
+      if (cropRows.length === 0) {
+        await message.reply(
+          `Bạn không có mức cân nặng nào của ${formattedItem} đủ số lượng **x${parsedSell.qty}** để bán.`
+        );
+        return;
+      }
+
+      // Nếu chỉ có đúng 1 mức kg -> bán luôn không cần hỏi
+      if (cropRows.length === 1) {
+        const w = Number(cropRows[0].weight_kg);
+        const { data } = await supabase.rpc("shop_sell_crop", {
+          p_discord_id: message.author.id,
+          p_item_code: shopItem.code,
+          p_weight_kg: w,
+          p_mutation: cropRows[0].mutation ?? "",
+          p_quantity: parsedSell.qty,
+          p_unit_base_sell_price: shopItem.sellPrice,
+        });
+
+        const res = data as {
+          ok?: boolean;
+          unit_price?: number;
+          total_gain?: number;
+          remaining_quantity?: number;
+          remaining_points?: number;
+        } | null;
+
+        if (!res?.ok) {
+          await message.reply("Không thể bán nông sản lúc này, thử lại sau nhé.");
+          return;
+        }
+
+        await message.reply(
+          `💰 Đã bán \`x${parsedSell.qty}\` ${formattedItem} (**${w}kg**) với giá **${res.unit_price}** điểm/cây (nhận **+${res.total_gain}** điểm).\n` +
+            `Mức ${w}kg còn: **x${res.remaining_quantity}** • Tổng điểm: **${res.remaining_points}**.`
+        );
+        return;
+      }
+
+      // Nhiều mức kg -> hiện Menu chọn đúng cây muốn bán
+      const selectId = `sell_crop_select_${message.id}`;
+      const options = cropRows.slice(0, 24).map((r) => {
+        const w = Number(r.weight_kg);
+        const unitPrice = calcWeightedPrice(
+          shopItem.sellPrice,
+          w,
+          itemDef.baseKg
+        );
+        return {
+          label: `${w}kg (Hiện có: x${r.quantity})`,
+          description: `Bán x${parsedSell.qty} nhận +${unitPrice * parsedSell.qty} điểm (${unitPrice}/cây)`,
+          value: `${w}|${r.mutation ?? ""}`,
+        };
+      });
+
+      options.push({
+        label: "Bán toàn bộ các cây này (ALL)",
+        description: "Bán hết mọi mức kg của loại cây này trong kho",
+        value: "ALL|",
+      });
+
+      const menuRow =
+        new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+          new StringSelectMenuBuilder()
+            .setCustomId(selectId)
+            .setPlaceholder(`Chọn cây ${shopItem.name} muốn bán...`)
+            .addOptions(options)
+        );
+
+      const promptMsg = await message.reply({
+        content: `Bạn đang có nhiều cây ${formattedItem} với cân nặng khác nhau. Hãy chọn đúng cây muốn bán (**x${parsedSell.qty}**):`,
+        components: [menuRow],
+      });
+
+      try {
+        const selectInt = await promptMsg.awaitMessageComponent({
+          componentType: ComponentType.StringSelect,
+          time: 45_000,
+          filter: (i) =>
+            i.customId === selectId && i.user.id === message.author.id,
+        });
+
+        const [chosenW, chosenMut] = selectInt.values[0].split("|");
+
+        if (chosenW === "ALL") {
+          const { data } = await supabase.rpc("shop_sell_all_crops", {
+            p_discord_id: message.author.id,
+            p_item_code: shopItem.code,
+            p_unit_base_sell_price: shopItem.sellPrice,
+          });
+          const res = data as {
+            ok?: boolean;
+            total_quantity?: number;
+            total_gain?: number;
+            remaining_points?: number;
+          } | null;
+
+          if (!res?.ok) {
+            await selectInt.update({
+              content: "Không thể bán nông sản lúc này.",
+              components: [],
+            });
+            return;
+          }
+
+          await selectInt.update({
+            content:
+              `💰 Đã bán toàn bộ \`x${res.total_quantity}\` ${formattedItem} (nhận **+${res.total_gain}** điểm).\n` +
+              `Tổng điểm hiện tại: **${res.remaining_points}**.`,
+            components: [],
+          });
+          return;
+        }
+
+        const weightNum = Number(chosenW);
+        const { data } = await supabase.rpc("shop_sell_crop", {
+          p_discord_id: message.author.id,
+          p_item_code: shopItem.code,
+          p_weight_kg: weightNum,
+          p_mutation: chosenMut ?? "",
+          p_quantity: parsedSell.qty,
+          p_unit_base_sell_price: shopItem.sellPrice,
+        });
+
+        const res = data as {
+          ok?: boolean;
+          unit_price?: number;
+          total_gain?: number;
+          remaining_quantity?: number;
+          remaining_points?: number;
+        } | null;
+
+        if (!res?.ok) {
+          await selectInt.update({
+            content: "Số lượng cây đã thay đổi, không thể hoàn tất giao dịch.",
+            components: [],
+          });
+          return;
+        }
+
+        await selectInt.update({
+          content:
+            `💰 Đã bán \`x${parsedSell.qty}\` ${formattedItem} (**${weightNum}kg**) với giá **${res.unit_price}** điểm/cây (nhận **+${res.total_gain}** điểm).\n` +
+            `Mức ${weightNum}kg còn: **x${res.remaining_quantity}** • Tổng điểm: **${res.remaining_points}**.`,
+          components: [],
+        });
+      } catch {
+        await promptMsg
+          .edit({
+            content: "⌛ Đã hết thời gian chọn cây để bán.",
+            components: [],
+          })
+          .catch(() => {});
+      }
+      return;
+    }
+
+    // Nhánh 2B: Vật phẩm thường không có kg
     const { data, error } = await supabase.rpc("shop_sell_item", {
       p_discord_id: message.author.id,
       p_item_code: shopItem.code,
-      p_quantity: qty,
+      p_quantity: parsedSell.qty,
       p_unit_price: shopItem.sellPrice,
     });
 
@@ -262,7 +558,7 @@ export async function execute(message: Message): Promise<void> {
     if (!res?.ok) {
       if (res?.reason === "not_enough_items") {
         await message.reply(
-          `Bạn không đủ ${formatItemName(shopItem.name, shopItem.rarity)} trong kho để bán (hiện có **x${res.current_quantity ?? 0}**, cần **x${qty}**).`
+          `Bạn không đủ ${formattedItem} trong kho để bán (hiện có **x${res.current_quantity ?? 0}**, cần **x${parsedSell.qty}**).`
         );
         return;
       }
@@ -271,13 +567,13 @@ export async function execute(message: Message): Promise<void> {
     }
 
     await message.reply(
-      `💰 Đã bán **x${qty}** ${formatItemName(shopItem.name, shopItem.rarity)} với giá **${shopItem.sellPrice}** điểm/món (nhận **+${res.total_gain}** điểm).\n` +
+      `💰 Đã bán \`x${parsedSell.qty}\` ${formattedItem} với giá **${shopItem.sellPrice}** điểm/món (nhận **+${res.total_gain}** điểm).\n` +
         `Kho còn: **x${res.remaining_quantity}** • Tổng điểm hiện tại: **${res.remaining_points}**.`
     );
     return;
   }
 
-  // 3. Xem bảng shop (hỗ trợ !shop, !shop 2, !shop <từ_khóa>, !shop search <từ_khóa>)
+  // 3. Xem bảng shop
   let currentPage = 1;
   let searchQuery = "";
 
