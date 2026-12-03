@@ -1,11 +1,13 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import {
+  calcWeightedPrice,
   findItemByCodeOrName,
   formatItemName,
   getItemByCode,
   getRarityEmbedColor,
 } from "../items.js";
+import { getShopSnapshot } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -13,11 +15,18 @@ export const commandInfo: CommandMeta = {
   aliases: ["inv"],
   command: "!bag [@user | info <tên_hoặc_mã> [@user]]",
   description:
-    "Xem bảng kho đồ gọn hoặc xem chi tiết vật phẩm qua !bag info <tên>.",
+    "Xem bảng kho đồ gọn hoặc xem chi tiết từng mức kg vật phẩm qua !bag info <tên>.",
 };
 
 type UserItemRow = {
   item_code: string;
+  quantity: number;
+};
+
+type UserCropRow = {
+  item_code: string;
+  weight_kg: number;
+  mutation: string;
   quantity: number;
 };
 
@@ -37,11 +46,9 @@ const RARITY_DOT_MAP: Record<string, string> = {
   "truyền thuyết": "🟡",
 };
 
-function formatBagRow(name: string, rarity: string | undefined, qty: number): string {
+function getDot(rarity?: string | null): string {
   const key = (rarity ?? "thường").trim().toLowerCase();
-  const dot = RARITY_DOT_MAP[key] ?? "⚪";
-  // Đặt số lượng ngay sau chấm màu để thẳng hàng và không bao giờ rớt dòng lẻ
-  return `${dot} \`x${qty}\` **${name}**`;
+  return RARITY_DOT_MAP[key] ?? "⚪";
 }
 
 export async function execute(message: Message): Promise<void> {
@@ -64,7 +71,7 @@ export async function execute(message: Message): Promise<void> {
 
     if (!itemQuery) {
       await message.reply(
-        "Bạn chưa nhập tên hoặc mã vật phẩm! Ví dụ: `!bag info Thanh Thủy hạt` hoặc `!bag info linh_huong`."
+        "Bạn chưa nhập tên hoặc mã vật phẩm! Ví dụ: `!bag info Thanh Thủy hoa`."
       );
       return;
     }
@@ -77,30 +84,49 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    const [{ data: ownedRow }, { data: asSeedRecipe }, { data: asHarvestRecipe }] =
-      await Promise.all([
-        supabase
-          .from("discord_user_items")
-          .select("quantity")
-          .eq("discord_id", ownerUser.id)
-          .eq("item_code", itemDef.code)
-          .maybeSingle(),
-        supabase
-          .from("discord_crop_recipes")
-          .select("seed_item_code, harvest_item_code, harvest_quantity, grow_seconds")
-          .eq("seed_item_code", itemDef.code)
-          .maybeSingle(),
-        supabase
-          .from("discord_crop_recipes")
-          .select("seed_item_code, harvest_item_code, harvest_quantity, grow_seconds")
-          .eq("harvest_item_code", itemDef.code)
-          .maybeSingle(),
-      ]);
+    const [
+      { data: ownedRow },
+      { data: cropRowsData },
+      { data: asSeedRecipe },
+      { data: asHarvestRecipe },
+      shopSnapshot,
+    ] = await Promise.all([
+      supabase
+        .from("discord_user_items")
+        .select("quantity")
+        .eq("discord_id", ownerUser.id)
+        .eq("item_code", itemDef.code)
+        .maybeSingle(),
+      supabase
+        .from("discord_user_crops")
+        .select("item_code, weight_kg, mutation, quantity")
+        .eq("discord_id", ownerUser.id)
+        .eq("item_code", itemDef.code)
+        .gt("quantity", 0)
+        .order("weight_kg", { ascending: false }),
+      supabase
+        .from("discord_crop_recipes")
+        .select("seed_item_code, harvest_item_code, harvest_quantity, grow_seconds")
+        .eq("seed_item_code", itemDef.code)
+        .maybeSingle(),
+      supabase
+        .from("discord_crop_recipes")
+        .select("seed_item_code, harvest_item_code, harvest_quantity, grow_seconds")
+        .eq("harvest_item_code", itemDef.code)
+        .maybeSingle(),
+      getShopSnapshot(),
+    ]);
 
-    const quantity = ownedRow?.quantity ?? 0;
+    const cropRows = (cropRowsData ?? []) as UserCropRow[];
+    const totalCropQty = cropRows.reduce((s, r) => s + Number(r.quantity), 0);
+    const quantity = itemDef.baseKg > 0 ? totalCropQty : (ownedRow?.quantity ?? 0);
+
     const dropPct = (itemDef.dropRate * 100)
       .toFixed(2)
       .replace(/\.00$/, "");
+
+    const shopInfo = shopSnapshot.items.find((s) => s.code === itemDef.code);
+    const baseSellPrice = shopInfo?.sellPrice ?? 0;
 
     const detailEmbed = new EmbedBuilder()
       .setColor(getRarityEmbedColor(itemDef.rarity))
@@ -118,8 +144,9 @@ export async function execute(message: Message): Promise<void> {
           inline: true,
         },
         {
-          name: "Tỉ lệ rơi (!pray)",
-          value: `**${dropPct}%**`,
+          name: itemDef.baseKg > 0 ? "Hệ số kg cơ bản" : "Tỉ lệ rơi (!pray)",
+          value:
+            itemDef.baseKg > 0 ? `**${itemDef.baseKg}kg**` : `**${dropPct}%**`,
           inline: true,
         }
       )
@@ -128,6 +155,30 @@ export async function execute(message: Message): Promise<void> {
         iconURL: message.client.user?.displayAvatarURL(),
       })
       .setTimestamp();
+
+    if (itemDef.baseKg > 0) {
+      if (cropRows.length === 0) {
+        detailEmbed.addFields({
+          name: "Danh sách từng cây đang giữ",
+          value: "*Chưa có cây nào trong kho.*",
+          inline: false,
+        });
+      } else {
+        const listLines = cropRows.map((c) => {
+          const w = Number(c.weight_kg);
+          const price = calcWeightedPrice(baseSellPrice, w, itemDef.baseKg);
+          const priceStr =
+            shopInfo?.canSell && price > 0 ? ` • Giá bán: **${price}** điểm` : "";
+          const mutStr = c.mutation ? ` [${c.mutation}]` : "";
+          return `• \`${w}kg\`${mutStr} **(x${c.quantity})**${priceStr}`;
+        });
+        detailEmbed.addFields({
+          name: `Danh sách từng cây đang giữ (${cropRows.length} mức kg)`,
+          value: listLines.join("\n").slice(0, 1020),
+          inline: false,
+        });
+      }
+    }
 
     const seedRecipe = asSeedRecipe as CropRecipeInfo | null;
     const harvestRecipe = asHarvestRecipe as CropRecipeInfo | null;
@@ -157,24 +208,59 @@ export async function execute(message: Message): Promise<void> {
   const member = message.guild?.members.cache.get(targetUser.id);
   const displayName = member?.displayName ?? targetUser.displayName;
 
-  const { data, error } = await supabase
-    .from("discord_user_items")
-    .select("item_code, quantity")
-    .eq("discord_id", targetUser.id)
-    .gt("quantity", 0);
+  const [{ data: itemsData, error: itemErr }, { data: cropsData, error: cropErr }] =
+    await Promise.all([
+      supabase
+        .from("discord_user_items")
+        .select("item_code, quantity")
+        .eq("discord_id", targetUser.id)
+        .gt("quantity", 0),
+      supabase
+        .from("discord_user_crops")
+        .select("item_code, weight_kg, mutation, quantity")
+        .eq("discord_id", targetUser.id)
+        .gt("quantity", 0),
+    ]);
 
-  if (error) {
-    console.error("Lỗi truy vấn kho đồ:", error);
+  if (itemErr || cropErr) {
+    console.error("Lỗi truy vấn kho đồ:", itemErr ?? cropErr);
     await message.reply("Có lỗi khi mở kho đồ, thử lại sau nhé.");
     return;
   }
 
-  const rows = ((data ?? []) as UserItemRow[]).sort((a, b) =>
-    a.item_code.localeCompare(b.item_code, "en", {
-      numeric: true,
-      sensitivity: "base",
-    })
+  const normalRows = (itemsData ?? []) as UserItemRow[];
+  const cropRows = (cropsData ?? []) as UserCropRow[];
+
+  // Gom nhóm nông sản theo item_code để không tràn màn hình điện thoại
+  const groupedCrops = new Map<
+    string,
+    { totalQty: number; totalKg: number; maxKg: number }
+  >();
+
+  for (const r of cropRows) {
+    const qty = Number(r.quantity);
+    const w = Number(r.weight_kg);
+    const cur = groupedCrops.get(r.item_code) ?? {
+      totalQty: 0,
+      totalKg: 0,
+      maxKg: 0,
+    };
+    cur.totalQty += qty;
+    cur.totalKg = Math.round((cur.totalKg + w * qty) * 10) / 10;
+    if (w > cur.maxKg) cur.maxKg = w;
+    groupedCrops.set(r.item_code, cur);
+  }
+
+  const allCodes = Array.from(
+    new Set([
+      ...normalRows.map((r) => r.item_code),
+      ...Array.from(groupedCrops.keys()),
+    ])
+  ).sort((a, b) =>
+    a.localeCompare(b, "en", { numeric: true, sensitivity: "base" })
   );
+
+  const normalMap = new Map(normalRows.map((r) => [r.item_code, r.quantity]));
 
   const embed = new EmbedBuilder()
     .setColor(0x38bdf8)
@@ -183,22 +269,28 @@ export async function execute(message: Message): Promise<void> {
       iconURL: targetUser.displayAvatarURL({ size: 128 }),
     })
     .setFooter({
-      text: "Xem chi tiết món: !bag info <tên vật phẩm>",
+      text: "Xem từng mức kg của cây: !bag info <tên cây>",
       iconURL: message.client.user?.displayAvatarURL(),
     })
     .setTimestamp();
 
-  if (rows.length === 0) {
+  if (allCodes.length === 0) {
     embed.setDescription(
       "Kho đồ hiện đang trống. Hãy thử `!pray` để cầu cơ duyên nhận vật phẩm!"
     );
   } else {
     const lines = await Promise.all(
-      rows.map(async (row) => {
-        const def = await getItemByCode(row.item_code);
-        const name = def ? def.name : row.item_code;
-        const rarity = def ? def.rarity : "Thường";
-        return formatBagRow(name, rarity, row.quantity);
+      allCodes.map(async (code) => {
+        const def = await getItemByCode(code);
+        const name = def ? def.name : code;
+        const dot = getDot(def?.rarity);
+        const cropGroup = groupedCrops.get(code);
+
+        if (cropGroup) {
+          return `${dot} \`x${cropGroup.totalQty}\` **${name}** — **${cropGroup.totalKg}kg** *(Max: ${cropGroup.maxKg}kg)*`;
+        }
+        const qty = normalMap.get(code) ?? 0;
+        return `${dot} \`x${qty}\` **${name}**`;
       })
     );
 
