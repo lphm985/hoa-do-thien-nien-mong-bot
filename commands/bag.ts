@@ -15,12 +15,13 @@ export const commandInfo: CommandMeta = {
   aliases: ["inv"],
   command: "!bag [@user | info <tên_hoặc_mã> [@user]]",
   description:
-    "Xem bảng kho đồ gọn hoặc xem chi tiết từng mức kg vật phẩm qua !bag info <tên>.",
+    "Xem bảng kho đồ gọn hoặc xem chi tiết từng mức kg kèm ID 6 số qua !bag info <tên>.",
 };
 
 type UserItemRow = {
   item_code: string;
   quantity: number;
+  display_id?: string | null;
 };
 
 type UserCropRow = {
@@ -28,6 +29,7 @@ type UserCropRow = {
   weight_kg: number;
   mutation: string;
   quantity: number;
+  display_id?: string | null;
 };
 
 type CropRecipeInfo = {
@@ -93,13 +95,13 @@ export async function execute(message: Message): Promise<void> {
     ] = await Promise.all([
       supabase
         .from("discord_user_items")
-        .select("quantity")
+        .select("quantity, display_id")
         .eq("discord_id", ownerUser.id)
         .eq("item_code", itemDef.code)
         .maybeSingle(),
       supabase
         .from("discord_user_crops")
-        .select("item_code, weight_kg, mutation, quantity")
+        .select("item_code, weight_kg, mutation, quantity, display_id")
         .eq("discord_id", ownerUser.id)
         .eq("item_code", itemDef.code)
         .gt("quantity", 0)
@@ -128,11 +130,16 @@ export async function execute(message: Message): Promise<void> {
     const shopInfo = shopSnapshot.items.find((s) => s.code === itemDef.code);
     const baseSellPrice = shopInfo?.sellPrice ?? 0;
 
+    const idBadge =
+      itemDef.baseKg <= 0 && ownedRow?.display_id
+        ? ` • ID: \`#${ownedRow.display_id}\``
+        : "";
+
     const detailEmbed = new EmbedBuilder()
       .setColor(getRarityEmbedColor(itemDef.rarity))
       .setTitle("Chi Tiết Vật Phẩm")
       .setDescription(
-        `${formatItemName(itemDef.name, itemDef.rarity)}\n` +
+        `${formatItemName(itemDef.name, itemDef.rarity)}${idBadge}\n` +
           (itemDef.description
             ? `*${itemDef.description}*`
             : "*Vật phẩm chưa có mô tả chi tiết.*")
@@ -151,7 +158,7 @@ export async function execute(message: Message): Promise<void> {
         }
       )
       .setFooter({
-        text: "Hoạ Đồ Thiên Niên Mộng",
+        text: "Dùng !showcase <ID_6_số> để cất vào tủ trưng bày",
         iconURL: message.client.user?.displayAvatarURL(),
       })
       .setTimestamp();
@@ -168,9 +175,10 @@ export async function execute(message: Message): Promise<void> {
           const w = Number(c.weight_kg);
           const price = calcWeightedPrice(baseSellPrice, w, itemDef.baseKg);
           const priceStr =
-            shopInfo?.canSell && price > 0 ? ` • Giá bán: **${price}** điểm` : "";
+            shopInfo?.canSell && price > 0 ? ` • **${price}**đ` : "";
           const mutStr = c.mutation ? ` [${c.mutation}]` : "";
-          return `• \`${w}kg\`${mutStr} **(x${c.quantity})**${priceStr}`;
+          const idStr = c.display_id ? ` • ID: \`#${c.display_id}\`` : "";
+          return `• \`${w}kg\`${mutStr} **(x${c.quantity})**${priceStr}${idStr}`;
         });
         detailEmbed.addFields({
           name: `Danh sách từng cây đang giữ (${cropRows.length} mức kg)`,
@@ -212,12 +220,12 @@ export async function execute(message: Message): Promise<void> {
     await Promise.all([
       supabase
         .from("discord_user_items")
-        .select("item_code, quantity")
+        .select("item_code, quantity, display_id")
         .eq("discord_id", targetUser.id)
         .gt("quantity", 0),
       supabase
         .from("discord_user_crops")
-        .select("item_code, weight_kg, mutation, quantity")
+        .select("item_code, weight_kg, mutation, quantity, display_id")
         .eq("discord_id", targetUser.id)
         .gt("quantity", 0),
     ]);
@@ -231,10 +239,9 @@ export async function execute(message: Message): Promise<void> {
   const normalRows = (itemsData ?? []) as UserItemRow[];
   const cropRows = (cropsData ?? []) as UserCropRow[];
 
-  // Gom nhóm nông sản theo item_code để không tràn màn hình điện thoại
   const groupedCrops = new Map<
     string,
-    { totalQty: number; totalKg: number; maxKg: number }
+    { totalQty: number; totalKg: number; maxKg: number; variantCount: number; singleId?: string | null }
   >();
 
   for (const r of cropRows) {
@@ -244,10 +251,14 @@ export async function execute(message: Message): Promise<void> {
       totalQty: 0,
       totalKg: 0,
       maxKg: 0,
+      variantCount: 0,
+      singleId: r.display_id,
     };
     cur.totalQty += qty;
     cur.totalKg = Math.round((cur.totalKg + w * qty) * 10) / 10;
     if (w > cur.maxKg) cur.maxKg = w;
+    cur.variantCount += 1;
+    if (cur.variantCount > 1) cur.singleId = null;
     groupedCrops.set(r.item_code, cur);
   }
 
@@ -260,7 +271,7 @@ export async function execute(message: Message): Promise<void> {
     a.localeCompare(b, "en", { numeric: true, sensitivity: "base" })
   );
 
-  const normalMap = new Map(normalRows.map((r) => [r.item_code, r.quantity]));
+  const normalMap = new Map(normalRows.map((r) => [r.item_code, r]));
 
   const embed = new EmbedBuilder()
     .setColor(0x38bdf8)
@@ -269,7 +280,7 @@ export async function execute(message: Message): Promise<void> {
       iconURL: targetUser.displayAvatarURL({ size: 128 }),
     })
     .setFooter({
-      text: "Xem từng mức kg của cây: !bag info <tên cây>",
+      text: "Xem ID 6 số từng cây: !bag info <tên cây> • Trưng bày: !showcase <ID>",
       iconURL: message.client.user?.displayAvatarURL(),
     })
     .setTimestamp();
@@ -287,10 +298,13 @@ export async function execute(message: Message): Promise<void> {
         const cropGroup = groupedCrops.get(code);
 
         if (cropGroup) {
-          return `${dot} \`x${cropGroup.totalQty}\` **${name}** — **${cropGroup.totalKg}kg** *(Max: ${cropGroup.maxKg}kg)*`;
+          const singleTag = cropGroup.singleId ? ` \`#${cropGroup.singleId}\`` : "";
+          return `${dot} \`x${cropGroup.totalQty}\` **${name}** — **${cropGroup.totalKg}kg** *(Max: ${cropGroup.maxKg}kg)*${singleTag}`;
         }
-        const qty = normalMap.get(code) ?? 0;
-        return `${dot} \`x${qty}\` **${name}**`;
+        const norm = normalMap.get(code);
+        const qty = norm?.quantity ?? 0;
+        const idTag = norm?.display_id ? ` \`#${norm.display_id}\`` : "";
+        return `${dot} \`x${qty}\` **${name}**${idTag}`;
       })
     );
 
