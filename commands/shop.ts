@@ -10,11 +10,7 @@ import {
   type Message,
 } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import {
-  colorizeItemName,
-  findItemByCodeOrName,
-  wrapAnsiBlock,
-} from "../items.js";
+import { findItemByCodeOrName, formatItemName } from "../items.js";
 import { getShopSnapshot, type ShopItemPricing } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
@@ -79,7 +75,7 @@ function buildShopView(params: {
     })
     .setTimestamp();
 
-    if (pageItems.length === 0) {
+  if (pageItems.length === 0) {
     embed.addFields({
       name: "Trống",
       value: params.searchQuery.trim()
@@ -102,14 +98,6 @@ function buildShopView(params: {
     embed.addFields({
       name: `Danh sách vật phẩm (Trang ${safePage}/${totalPages})`,
       value: blocks.join("\n\n"),
-      inline: false,
-    });
-  }
-
-
-    embed.addFields({
-      name: `Danh sách vật phẩm (Trang ${safePage}/${totalPages})`,
-      value: wrapAnsiBlock(ansiLines),
       inline: false,
     });
   }
@@ -209,7 +197,7 @@ export async function execute(message: Message): Promise<void> {
     if (!res?.ok) {
       if (res?.reason === "not_enough_points") {
         await message.reply(
-          `Không đủ điểm để mua **x${qty} ${shopItem.name}** (cần **${res.total_cost}** điểm, bạn hiện có **${res.current_points}** điểm).`
+          `Không đủ điểm để mua **x${qty}** ${formatItemName(shopItem.name, shopItem.rarity)} (cần **${res.total_cost}** điểm, bạn hiện có **${res.current_points}** điểm).`
         );
         return;
       }
@@ -218,7 +206,7 @@ export async function execute(message: Message): Promise<void> {
     }
 
     await message.reply(
-      `🛒 Đã mua **x${qty} ${shopItem.name}** với giá **${shopItem.buyPrice}** điểm/món (tổng: **${res.total_cost}** điểm).\n` +
+      `🛒 Đã mua **x${qty}** ${formatItemName(shopItem.name, shopItem.rarity)} với giá **${shopItem.buyPrice}** điểm/món (tổng: **${res.total_cost}** điểm).\n` +
         `Trong kho hiện có: **x${res.new_quantity}** • Điểm còn lại: **${res.remaining_points}**.`
     );
     return;
@@ -274,7 +262,7 @@ export async function execute(message: Message): Promise<void> {
     if (!res?.ok) {
       if (res?.reason === "not_enough_items") {
         await message.reply(
-          `Bạn không đủ **${shopItem.name}** trong kho để bán (hiện có **x${res.current_quantity ?? 0}**, cần **x${qty}**).`
+          `Bạn không đủ ${formatItemName(shopItem.name, shopItem.rarity)} trong kho để bán (hiện có **x${res.current_quantity ?? 0}**, cần **x${qty}**).`
         );
         return;
       }
@@ -283,7 +271,7 @@ export async function execute(message: Message): Promise<void> {
     }
 
     await message.reply(
-      `💰 Đã bán **x${qty} ${shopItem.name}** với giá **${shopItem.sellPrice}** điểm/món (nhận **+${res.total_gain}** điểm).\n` +
+      `💰 Đã bán **x${qty}** ${formatItemName(shopItem.name, shopItem.rarity)} với giá **${shopItem.sellPrice}** điểm/món (nhận **+${res.total_gain}** điểm).\n` +
         `Kho còn: **x${res.remaining_quantity}** • Tổng điểm hiện tại: **${res.remaining_points}**.`
     );
     return;
