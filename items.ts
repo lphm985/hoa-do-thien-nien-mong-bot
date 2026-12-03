@@ -17,6 +17,27 @@ type DiscordItemRow = {
   is_active: boolean;
 };
 
+const ANSI_RESET = "\u001b[0m";
+
+const RARITY_ANSI_MAP: Record<string, string> = {
+  "thường": "\u001b[1;37m",        // Trắng
+  "hiếm": "\u001b[1;32m",          // Xanh lá
+  "tinh anh": "\u001b[1;34m",      // Xanh dương
+  "sử thi": "\u001b[1;35m",        // Tím
+  "truyền thuyết": "\u001b[1;33m", // Vàng
+};
+
+export function colorizeItemName(name: string, rarity?: string | null): string {
+  const key = (rarity ?? "thường").trim().toLowerCase();
+  const colorCode = RARITY_ANSI_MAP[key] ?? "\u001b[1;37m";
+  return `${colorCode}${name}${ANSI_RESET}`;
+}
+
+export function wrapAnsiBlock(lines: string[]): string {
+  return ["```ansi", ...lines, "```"].join("\n");
+}
+
+
 const CACHE_TTL_MS = 30_000; // Làm mới danh sách vật phẩm sau mỗi 30 giây
 let cachedItems: ItemDefinition[] = [];
 let lastFetchedAt = 0;
