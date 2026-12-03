@@ -79,7 +79,7 @@ function buildShopView(params: {
     })
     .setTimestamp();
 
-  if (pageItems.length === 0) {
+    if (pageItems.length === 0) {
     embed.addFields({
       name: "Trống",
       value: params.searchQuery.trim()
@@ -87,24 +87,25 @@ function buildShopView(params: {
         : "Chưa có vật phẩm nào được mở giao dịch trong shop.",
     });
   } else {
-    const ansiLines = pageItems.flatMap((it, idx) => {
-      const coloredName = colorizeItemName(it.name, it.rarity);
-      const buyPart = it.canBuy ? `Mua: ${it.buyPrice}` : "Mua: Tắt";
-      const sellPart = it.canSell ? `Bán: ${it.sellPrice}` : "Bán: Tắt";
+    const blocks = pageItems.map((it) => {
+      const buyPart = it.canBuy ? `Mua: **${it.buyPrice}**` : "Mua: *Tắt*";
+      const sellPart = it.canSell ? `Bán: **${it.sellPrice}**` : "Bán: *Tắt*";
       const trend =
         it.changePercent > 0
-          ? ` • \u001b[0;32m+${it.changePercent}%\u001b[0m`
+          ? ` • 📈 **+${it.changePercent}%**`
           : it.changePercent < 0
-            ? ` • \u001b[0;31m${it.changePercent}%\u001b[0m`
+            ? ` • 📉 **${it.changePercent}%**`
             : "";
-
-      const entry = [
-        `${coloredName} (${it.code})`,
-        `${buyPart} | ${sellPart}${trend}`,
-      ];
-      if (idx < pageItems.length - 1) entry.push("");
-      return entry;
+      return `${formatItemName(it.name, it.rarity)}\n${buyPart} | ${sellPart}${trend}`;
     });
+
+    embed.addFields({
+      name: `Danh sách vật phẩm (Trang ${safePage}/${totalPages})`,
+      value: blocks.join("\n\n"),
+      inline: false,
+    });
+  }
+
 
     embed.addFields({
       name: `Danh sách vật phẩm (Trang ${safePage}/${totalPages})`,
