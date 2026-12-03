@@ -1,60 +1,124 @@
 import { EmbedBuilder, type Message } from "discord.js";
+import type { CommandMeta } from "../commandLoader.js";
 import { supabase } from "../supabase.js";
-export const commandInfo = {
+import { buildShowcaseLines } from "./showcase.js";
+
+export const commandInfo: CommandMeta = {
   name: "stats",
   command: "!stats [@user]",
-  description: "Xem bảng thông tin, ảnh đại diện và tổng điểm của bản thân hoặc người khác.",
-};
-// Đổi: export async function handleStatsCommand -> export async function execute
-
-type PrayStatsRow = {
-  discord_id: string;
-  pray_points: number;
+  description:
+    "Xem hồ sơ điểm cầu nguyện, nông trại, kho đồ và tủ trưng bày vật phẩm.",
 };
 
 export async function execute(message: Message): Promise<void> {
   const targetUser = message.mentions.users.first() ?? message.author;
   const member = message.guild?.members.cache.get(targetUser.id);
-
-  // Ưu tiên tên hiển thị trong server, nếu không có thì lấy tên hiển thị chung
   const displayName = member?.displayName ?? targetUser.displayName;
-  const avatarUrl = targetUser.displayAvatarURL({ size: 256 });
 
-  const { data, error } = await supabase
-    .from("discord_pray_stats")
-    .select("discord_id, pray_points")
-    .eq("discord_id", targetUser.id)
-    .maybeSingle();
+  const [
+    { data: prayRow },
+    { data: itemsData },
+    { data: cropsData },
+    { data: farmPlots },
+    { data: userPlots },
+    showcaseLines,
+  ] = await Promise.all([
+    supabase
+      .from("discord_pray_stats")
+      .select("*")
+      .eq("discord_id", targetUser.id)
+      .maybeSingle(),
+    supabase
+      .from("discord_user_items")
+      .select("quantity")
+      .eq("discord_id", targetUser.id)
+      .gt("quantity", 0),
+    supabase
+      .from("discord_user_crops")
+      .select("weight_kg, quantity")
+      .eq("discord_id", targetUser.id)
+      .gt("quantity", 0),
+    supabase
+      .from("discord_farm_plots")
+      .select("seed_item_code, ready_at")
+      .eq("discord_id", targetUser.id),
+    supabase
+      .from("discord_user_plots")
+      .select("seed_item_code, ready_at")
+      .eq("discord_id", targetUser.id),
+    buildShowcaseLines(targetUser.id),
+  ]);
 
-  if (error) {
-    console.error("Lỗi truy vấn Supabase trong !stats:", error);
-    await message.reply("Có lỗi khi tải thông tin người dùng, thử lại sau nhé.");
-    return;
-  }
+  const points = Number(prayRow?.pray_points ?? 0);
+  const totalPrayCount =
+    prayRow?.pray_count !== undefined && prayRow?.pray_count !== null
+      ? Number(prayRow.pray_count)
+      : null;
 
-  const row = data as PrayStatsRow | null;
-  const totalPoints = row?.pray_points ?? 0;
+  const normalQty = (itemsData ?? []).reduce(
+    (sum, r) => sum + Number(r.quantity ?? 0),
+    0
+  );
+  const cropQty = (cropsData ?? []).reduce(
+    (sum, r) => sum + Number(r.quantity ?? 0),
+    0
+  );
+  const totalBagItems = normalQty + cropQty;
+  const totalCropKg =
+    Math.round(
+      (cropsData ?? []).reduce(
+        (sum, r) => sum + Number(r.weight_kg ?? 0) * Number(r.quantity ?? 0),
+        0
+      ) * 10
+    ) / 10;
+
+  const plots =
+    (farmPlots && farmPlots.length > 0 ? farmPlots : userPlots) ?? [];
+  const nowMs = Date.now();
+  const plantedCount = plots.filter((p) => Boolean(p.seed_item_code)).length;
+  const readyCount = plots.filter(
+    (p) =>
+      Boolean(p.seed_item_code) &&
+      p.ready_at &&
+      new Date(p.ready_at).getTime() <= nowMs
+  ).length;
 
   const embed = new EmbedBuilder()
-    .setColor(0xf59e0b)
-    .setTitle(`Hồ Sơ Đạo Hữu — ${displayName}`)
-    .setThumbnail(avatarUrl)
+    .setColor(0x38bdf8)
+    .setAuthor({
+      name: `Hồ Sơ Tu Luyện — ${displayName}`,
+      iconURL: targetUser.displayAvatarURL({ size: 128 }),
+    })
     .addFields(
       {
-        name: "Đạo hiệu",
-        value: `<@${targetUser.id}>`,
+        name: "Điểm cầu nguyện",
+        value: `**${points}** điểm${totalPrayCount !== null ? ` (${totalPrayCount} lần)` : ""}`,
         inline: true,
       },
       {
-        name: "Điểm cầu nguyện",
-        value: `**${totalPoints}**`,
+        name: "Kho đồ",
+        value: `**${totalBagItems}** món${totalCropKg > 0 ? ` (${totalCropKg}kg)` : ""}`,
         inline: true,
+      },
+      {
+        name: "Nông trại",
+        value:
+          plots.length > 0
+            ? `${plantedCount}/${plots.length} ô trồng (${readyCount} chín)`
+            : "Chưa mở ruộng",
+        inline: true,
+      },
+      {
+        name: `🏛️ Tủ Trưng Bày (${showcaseLines.length}/10)`,
+        value:
+          showcaseLines.length > 0
+            ? showcaseLines.join("\n").slice(0, 1020)
+            : "*Chưa trưng bày vật phẩm nào. Dùng `!showcase <ID_6_số>` để cất đồ xịn!*",
+        inline: false,
       }
-      // Sau này nghĩ ra chỉ số mới (vd: Cảnh giới, Linh thạch, Danh hiệu...),
-      // chỉ cần thêm tiếp object { name: "...", value: "...", inline: true } vào đây
     )
     .setFooter({
-      text: "Hoạ Đồ Thiên Niên Mộng",
+      text: "Xem mã ID 6 số của cây trong !bag info <tên cây>",
       iconURL: message.client.user?.displayAvatarURL(),
     })
     .setTimestamp();
