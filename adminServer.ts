@@ -18,7 +18,7 @@ function readFormBody(req: http.IncomingMessage): Promise<URLSearchParams> {
     let raw = "";
     req.on("data", (chunk) => {
       raw += chunk;
-      if (raw.length > 100_000) {
+      if (raw.length > 500_000) {
         reject(new Error("Payload too large"));
       }
     });
@@ -60,6 +60,35 @@ function renderLoginPage(): string {
     "</html>",
   ].join("\n");
 }
+
+type JsonRecipeInput = {
+  seed_code?: unknown;
+  seed_item_code?: unknown;
+  harvest_code?: unknown;
+  harvest_item_code?: unknown;
+  quantity?: unknown;
+  harvest_quantity?: unknown;
+  grow_seconds?: unknown;
+};
+
+type JsonItemInput = {
+  code?: unknown;
+  name?: unknown;
+  rarity?: unknown;
+  drop_percent?: unknown;
+  description?: unknown;
+  is_active?: unknown;
+  buy_price?: unknown;
+  base_buy_price?: unknown;
+  base_price?: unknown;
+  sell_price?: unknown;
+  base_sell_price?: unknown;
+  can_buy?: unknown;
+  shop_buy_enabled?: unknown;
+  can_sell?: unknown;
+  shop_sell_enabled?: unknown;
+  recipe?: JsonRecipeInput | null;
+};
 
 export function startAdminAndHealthServer(): void {
   const port = process.env.PORT || 3000;
@@ -358,17 +387,268 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 6. Giao diện trang quản trị /admin (3 Tab)
+      // 6. Nhập hàng loạt từ JSON (Tab 4)
+      if (req.method === "POST" && reqUrl.pathname === "/admin/import-json") {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const rawJson = (form.get("json_payload") ?? "").trim();
+          if (!rawJson) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Chưa nhập nội dung JSON. <a href='javascript:history.back()'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawJson);
+          } catch (e) {
+            const msg = e instanceof Error ? e.message : "JSON không hợp lệ";
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi cú pháp JSON: ${escapeHtml(msg)} <a href='javascript:history.back()'>Quay lại</a></h3>`
+            );
+            return;
+          }
+
+          let rawItems: JsonItemInput[] = [];
+          let extraRecipes: JsonRecipeInput[] = [];
+
+          if (Array.isArray(parsed)) {
+            rawItems = parsed as JsonItemInput[];
+          } else if (parsed && typeof parsed === "object") {
+            const obj = parsed as {
+              items?: unknown;
+              recipes?: unknown;
+            };
+            if (Array.isArray(obj.items)) {
+              rawItems = obj.items as JsonItemInput[];
+            }
+            if (Array.isArray(obj.recipes)) {
+              extraRecipes = obj.recipes as JsonRecipeInput[];
+            }
+          }
+
+          if (rawItems.length === 0 && extraRecipes.length === 0) {
+            res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>JSON phải là mảng vật phẩm [...] hoặc object { items: [...], recipes: [...] }. <a href='javascript:history.back()'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const nowIso = new Date().toISOString();
+          const itemsToUpsert: Array<Record<string, unknown>> = [];
+          const recipesToUpsert: Array<Record<string, unknown>> = [];
+
+          for (let idx = 0; idx < rawItems.length; idx++) {
+            const entry = rawItems[idx];
+            if (!entry || typeof entry !== "object") continue;
+
+            const code = String(entry.code ?? "")
+              .trim()
+              .toLowerCase();
+            const name = String(entry.name ?? "")
+              .normalize("NFC")
+              .trim()
+              .replace(/\s+/g, " ");
+
+            if (!code || !name) {
+              res.writeHead(400, {
+                "Content-Type": "text/html; charset=utf-8",
+              });
+              res.end(
+                `<h3>Phần tử thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
+              );
+              return;
+            }
+
+            const rarity = String(entry.rarity ?? "Thường").trim() || "Thường";
+            const dropPctRaw = Number(entry.drop_percent ?? 0);
+            const dropPct = Number.isNaN(dropPctRaw)
+              ? 0
+              : Math.max(0, Math.min(100, dropPctRaw));
+            const description = String(entry.description ?? "").trim();
+            const isActive =
+              entry.is_active === undefined ? true : Boolean(entry.is_active);
+
+            const buyRaw = Number(
+              entry.buy_price ?? entry.base_buy_price ?? entry.base_price ?? 0
+            );
+            const buyPrice = Number.isNaN(buyRaw)
+              ? 0
+              : Math.max(0, Math.floor(buyRaw));
+
+            const hasExplicitSell =
+              entry.sell_price !== undefined ||
+              entry.base_sell_price !== undefined;
+            const sellRaw = Number(
+              entry.sell_price ?? entry.base_sell_price ?? 0
+            );
+            const sellPrice = hasExplicitSell
+              ? Number.isNaN(sellRaw)
+                ? 0
+                : Math.max(0, Math.floor(sellRaw))
+              : buyPrice > 0
+                ? Math.max(1, Math.floor(buyPrice * 0.8))
+                : 0;
+
+            const canBuy =
+              entry.can_buy !== undefined
+                ? Boolean(entry.can_buy)
+                : entry.shop_buy_enabled !== undefined
+                  ? Boolean(entry.shop_buy_enabled)
+                  : buyPrice > 0;
+
+            const canSell =
+              entry.can_sell !== undefined
+                ? Boolean(entry.can_sell)
+                : entry.shop_sell_enabled !== undefined
+                  ? Boolean(entry.shop_sell_enabled)
+                  : sellPrice > 0;
+
+            itemsToUpsert.push({
+              code,
+              name,
+              rarity,
+              drop_rate: dropPct / 100,
+              description,
+              is_active: isActive,
+              base_price: buyPrice,
+              base_sell_price: sellPrice,
+              shop_buy_enabled: canBuy,
+              shop_sell_enabled: canSell,
+              shop_enabled: canBuy || canSell,
+              updated_at: nowIso,
+            });
+
+            if (entry.recipe && typeof entry.recipe === "object") {
+              const r = entry.recipe;
+              const harvestCode = String(
+                r.harvest_code ?? r.harvest_item_code ?? ""
+              )
+                .trim()
+                .toLowerCase();
+              if (harvestCode) {
+                const qtyRaw = Number(r.quantity ?? r.harvest_quantity ?? 1);
+                const growRaw = Number(r.grow_seconds ?? 120);
+                recipesToUpsert.push({
+                  seed_item_code: code,
+                  harvest_item_code: harvestCode,
+                  harvest_quantity: Math.max(
+                    1,
+                    Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
+                  ),
+                  grow_seconds: Math.max(
+                    5,
+                    Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
+                  ),
+                  updated_at: nowIso,
+                });
+              }
+            }
+          }
+
+          for (const r of extraRecipes) {
+            if (!r || typeof r !== "object") continue;
+            const seedCode = String(r.seed_code ?? r.seed_item_code ?? "")
+              .trim()
+              .toLowerCase();
+            const harvestCode = String(
+              r.harvest_code ?? r.harvest_item_code ?? ""
+            )
+              .trim()
+              .toLowerCase();
+            if (!seedCode || !harvestCode) continue;
+
+            const qtyRaw = Number(r.quantity ?? r.harvest_quantity ?? 1);
+            const growRaw = Number(r.grow_seconds ?? 120);
+            recipesToUpsert.push({
+              seed_item_code: seedCode,
+              harvest_item_code: harvestCode,
+              harvest_quantity: Math.max(
+                1,
+                Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
+              ),
+              grow_seconds: Math.max(
+                5,
+                Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
+              ),
+              updated_at: nowIso,
+            });
+          }
+
+          if (itemsToUpsert.length > 0) {
+            const { error: itemErr } = await supabase
+              .from("discord_items")
+              .upsert(itemsToUpsert, { onConflict: "code" });
+
+            if (itemErr) {
+              res.writeHead(500, {
+                "Content-Type": "text/html; charset=utf-8",
+              });
+              res.end(
+                `<h3>Lỗi lưu danh sách vật phẩm: ${escapeHtml(itemErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          if (recipesToUpsert.length > 0) {
+            const { error: recErr } = await supabase
+              .from("discord_crop_recipes")
+              .upsert(recipesToUpsert, { onConflict: "seed_item_code" });
+
+            if (recErr) {
+              res.writeHead(500, {
+                "Content-Type": "text/html; charset=utf-8",
+              });
+              res.end(
+                `<h3>Lỗi lưu công thức trồng: ${escapeHtml(recErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          await getActiveItems(true);
+
+          const summary = `Đã nhập ${itemsToUpsert.length} vật phẩm và ${recipesToUpsert.length} công thức trồng!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=import&saved=1&msg=${encodeURIComponent(summary)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi import JSON:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi nhập JSON.");
+        }
+        return;
+      }
+
+      // 7. Giao diện trang quản trị /admin (4 Tab)
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
         const saved = reqUrl.searchParams.get("saved") === "1";
+        const customMsg = reqUrl.searchParams.get("msg") ?? "";
         const tabParam = reqUrl.searchParams.get("tab");
         const activeTab =
           tabParam === "recipes"
             ? "recipes"
             : tabParam === "shop"
               ? "shop"
-              : "items";
+              : tabParam === "import"
+                ? "import"
+                : "items";
 
         if (!checkPassword(pw)) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -510,11 +790,50 @@ export function startAdminAndHealthServer(): void {
 
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
         const pwAttr = escapeHtml(pw);
+        const noticeText = customMsg
+          ? escapeHtml(customMsg)
+          : "Đã lưu dữ liệu và cập nhật hệ thống thành công!";
+
+        const sampleJson = JSON.stringify(
+          [
+            {
+              code: "linh_thao_hat",
+              name: "Linh Thảo Hạt",
+              rarity: "Thường",
+              drop_percent: 25,
+              description: "Hạt giống linh thảo cơ bản",
+              is_active: true,
+              buy_price: 20,
+              sell_price: 10,
+              can_buy: true,
+              can_sell: false,
+              recipe: {
+                harvest_code: "linh_thao",
+                quantity: 2,
+                grow_seconds: 120,
+              },
+            },
+            {
+              code: "linh_thao",
+              name: "Linh Thảo",
+              rarity: "Thường",
+              drop_percent: 0,
+              description: "Nông sản thu hoạch từ Linh Thảo Hạt",
+              is_active: true,
+              buy_price: 0,
+              sell_price: 45,
+              can_buy: false,
+              can_sell: true,
+            },
+          ],
+          null,
+          2
+        );
 
         const clientScript = [
           "<script>",
           "function switchTab(tab) {",
-          "  ['items', 'recipes', 'shop'].forEach(function(t) {",
+          "  ['items', 'recipes', 'shop', 'import'].forEach(function(t) {",
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
@@ -570,6 +889,19 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('price-form-title').textContent = 'Cấu hình Shop cho: ' + (btn.dataset.name || btn.dataset.code);",
           "  document.getElementById('price-form').scrollIntoView({ behavior: 'smooth' });",
           "}",
+          "function fillSampleJson() {",
+          "  var tpl = document.getElementById('json-sample-tpl').value;",
+          "  document.getElementById('json-payload').value = tpl;",
+          "}",
+          "function formatJsonBox() {",
+          "  var box = document.getElementById('json-payload');",
+          "  try {",
+          "    var obj = JSON.parse(box.value);",
+          "    box.value = JSON.stringify(obj, null, 2);",
+          "  } catch (e) {",
+          "    alert('JSON chưa đúng cú pháp: ' + e.message);",
+          "  }",
+          "}",
           "</script>",
         ].join("\n");
 
@@ -582,16 +914,17 @@ export function startAdminAndHealthServer(): void {
           "  <title>Quản Trị — Hoạ Đồ</title>",
           "  <style>",
           "    body { font-family: system-ui, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }",
-          "    .container { max-width: 940px; margin: 0 auto; }",
+          "    .container { max-width: 960px; margin: 0 auto; }",
           "    .tabs { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }",
-          "    .tab-btn { flex: 1; min-width: 120px; padding: 11px; border-radius: 10px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; font-weight: 700; font-size: 14px; cursor: pointer; margin-top: 0; }",
+          "    .tab-btn { flex: 1; min-width: 110px; padding: 11px; border-radius: 10px; border: 1px solid #334155; background: #1e293b; color: #cbd5e1; font-weight: 700; font-size: 14px; cursor: pointer; margin-top: 0; }",
           "    .tab-btn.active { background: #f59e0b; color: #0f172a; border-color: #f59e0b; }",
           "    .tab-panel { display: none; }",
           "    .tab-panel.active { display: block; }",
           "    .card { background: #1e293b; padding: 18px; border-radius: 12px; margin-bottom: 18px; }",
           "    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 12px; }",
           "    label { display: block; font-size: 13px; color: #cbd5e1; margin-bottom: 4px; }",
-          "    input, select { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; font-size: 14px; }",
+          "    input, select, textarea { width: 100%; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; box-sizing: border-box; font-size: 14px; }",
+          "    textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; line-height: 1.45; }",
           "    .btn-submit { background: #f59e0b; color: #0f172a; font-weight: 700; border: none; padding: 11px 18px; border-radius: 8px; cursor: pointer; margin-top: 12px; font-size: 15px; }",
           "    .btn-reset { background: #334155; color: #f8fafc; font-weight: 600; border: none; padding: 11px 14px; border-radius: 8px; cursor: pointer; margin-top: 12px; margin-left: 8px; font-size: 14px; }",
           "    .btn-edit { background: #38bdf8; color: #0f172a; font-weight: 700; border: none; padding: 6px 12px; border-radius: 6px; cursor: pointer; font-size: 13px; margin-top: 0; }",
@@ -604,13 +937,12 @@ export function startAdminAndHealthServer(): void {
           "<body>",
           '  <div class="container">',
           '    <h2 style="margin:0 0 12px">Hoạ Đồ — Trang Quản Trị</h2>',
-          saved
-            ? '    <div class="notice">Đã lưu dữ liệu và cập nhật hệ thống thành công!</div>'
-            : "",
+          saved ? `    <div class="notice">${noticeText}</div>` : "",
           '    <div class="tabs">',
           `      <button type="button" id="btn-tab-items" class="tab-btn ${activeTab === "items" ? "active" : ""}" onclick="switchTab('items')">1. Vật phẩm (${items.length})</button>`,
           `      <button type="button" id="btn-tab-recipes" class="tab-btn ${activeTab === "recipes" ? "active" : ""}" onclick="switchTab('recipes')">2. Công thức trồng (${recipes.length})</button>`,
           `      <button type="button" id="btn-tab-shop" class="tab-btn ${activeTab === "shop" ? "active" : ""}" onclick="switchTab('shop')">3. Shop &amp; Biến động</button>`,
+          `      <button type="button" id="btn-tab-import" class="tab-btn ${activeTab === "import" ? "active" : ""}" onclick="switchTab('import')">4. Nhập JSON</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -706,6 +1038,20 @@ export function startAdminAndHealthServer(): void {
           shopPriceRowsHtml ||
             '<tr><td colspan="6" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
           "      </tbody></table></div></div>",
+          "    </div>",
+          `    <div id="panel-import" class="tab-panel ${activeTab === "import" ? "active" : ""}">`,
+          '      <form class="card" method="POST" action="/admin/import-json">',
+          '        <h3 style="margin-top:0">Nhập hàng loạt Vật phẩm, Giá Shop &amp; Công thức trồng (JSON)</h3>',
+          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Dán mảng JSON các vật phẩm (tự động cập nhật nếu trùng <code>code</code>). Có thể gắn trực tiếp <code>recipe</code> vào từng hạt giống để chỉ định hạt nào ra cây nào, sản lượng và thời gian lớn.</p>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <textarea id="json-payload" name="json_payload" rows="16" placeholder="Dán mảng JSON [...] vào đây..." required></textarea>',
+          `        <textarea id="json-sample-tpl" style="display:none">${escapeHtml(sampleJson)}</textarea>`,
+          '        <div>',
+          '          <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Nhập dữ liệu JSON</button>',
+          '          <button type="button" class="btn-reset" onclick="fillSampleJson()">Điền JSON mẫu</button>',
+          '          <button type="button" class="btn-reset" onclick="formatJsonBox()">Định dạng đẹp JSON</button>',
+          "        </div>",
+          "      </form>",
           "    </div>",
           "  </div>",
           clientScript,
