@@ -1,7 +1,7 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import { supabase } from "../supabase.js";
-import { buildShowcaseLines } from "./showcase.js";
+import { buildShowcaseLines, getUserMaxShowcaseSlots } from "./showcase.js";
 
 export const commandInfo: CommandMeta = {
   name: "stats",
@@ -22,6 +22,7 @@ export async function execute(message: Message): Promise<void> {
     { data: farmPlots },
     { data: userPlots },
     showcaseLines,
+    maxShowcaseSlots,
   ] = await Promise.all([
     supabase
       .from("discord_pray_stats")
@@ -47,6 +48,7 @@ export async function execute(message: Message): Promise<void> {
       .select("seed_item_code, ready_at")
       .eq("discord_id", targetUser.id),
     buildShowcaseLines(targetUser.id),
+    getUserMaxShowcaseSlots(targetUser.id),
   ]);
 
   const points = Number(prayRow?.pray_points ?? 0);
@@ -109,7 +111,7 @@ export async function execute(message: Message): Promise<void> {
         inline: true,
       },
       {
-        name: `🏛️ Tủ Trưng Bày (${showcaseLines.length}/10)`,
+        name: `🏛️ Tủ Trưng Bày (${showcaseLines.length}/${maxShowcaseSlots})`,
         value:
           showcaseLines.length > 0
             ? showcaseLines.join("\n").slice(0, 1020)
