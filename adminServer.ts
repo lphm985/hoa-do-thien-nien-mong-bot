@@ -941,6 +941,227 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
+      // 9A. Lưu hàng loạt vật phẩm bên trong 1 Túi Hạt Gacha (Tab 5)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-gacha-pack-batch"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const packItemCode = (form.get("pack_item_code") ?? "").trim();
+          const rowsRaw = form.get("rows_json") ?? "[]";
+          const deletedRaw = form.get("deleted_ids_json") ?? "[]";
+
+          if (!packItemCode) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Thiếu mã túi hạt.");
+            return;
+          }
+
+          const rows = JSON.parse(rowsRaw) as Array<{
+            id?: string;
+            reward_item_code: string;
+            quantity: number;
+            weight: number;
+            is_featured: boolean;
+            is_active: boolean;
+          }>;
+          const deletedIds = (JSON.parse(deletedRaw) as Array<string | number>)
+            .map((v) => String(v).trim())
+            .filter(Boolean);
+
+          if (deletedIds.length > 0) {
+            const { error: delErr } = await supabase
+              .from("discord_gacha_pack_items")
+              .delete()
+              .eq("pack_item_code", packItemCode)
+              .in("id", deletedIds);
+            if (delErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(`<h3>Lỗi xóa vật phẩm khỏi túi: ${escapeHtml(delErr.message)}</h3>`);
+              return;
+            }
+          }
+
+          for (const r of rows) {
+            const rewardCode = String(r.reward_item_code ?? "").trim();
+            if (!rewardCode) continue;
+            const payload = {
+              pack_item_code: packItemCode,
+              reward_item_code: rewardCode,
+              quantity: Math.max(1, Number.parseInt(String(r.quantity ?? 1), 10) || 1),
+              weight: Math.max(0.01, Number.parseFloat(String(r.weight ?? 10)) || 10),
+              is_featured: Boolean(r.is_featured),
+              is_active: Boolean(r.is_active),
+            };
+            const rowId = String(r.id ?? "").trim();
+            if (rowId) {
+              const { error: updErr } = await supabase
+                .from("discord_gacha_pack_items")
+                .update(payload)
+                .eq("id", rowId)
+                .eq("pack_item_code", packItemCode);
+              if (updErr) {
+                res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+                res.end(`<h3>Lỗi cập nhật vật phẩm trong túi: ${escapeHtml(updErr.message)}</h3>`);
+                return;
+              }
+            } else {
+              const { error: insErr } = await supabase
+                .from("discord_gacha_pack_items")
+                .insert(payload);
+              if (insErr) {
+                res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+                res.end(`<h3>Lỗi thêm vật phẩm vào túi: ${escapeHtml(insErr.message)}</h3>`);
+                return;
+              }
+            }
+          }
+
+          const msg = `Đã lưu thay đổi cho túi ${packItemCode} (${rows.length} dòng)!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=gacha&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu batch túi hạt:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu hàng loạt túi hạt.");
+        }
+        return;
+      }
+
+      // 9A2. Lưu hàng loạt cấu hình + đột biến của 1 Thời tiết (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-weather-batch"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const code = (form.get("weather_code") ?? "").trim().toLowerCase();
+          const name = (form.get("name") ?? "").trim();
+          const icon = (form.get("icon") ?? "🌤️").trim() || "🌤️";
+          const description = (form.get("description") ?? "").trim();
+          const durationSeconds = Math.max(
+            10,
+            Number.parseInt(form.get("duration_seconds") ?? "300", 10) || 300
+          );
+          const tickIntervalSeconds = Math.max(
+            5,
+            Number.parseInt(form.get("tick_interval_seconds") ?? "30", 10) || 30
+          );
+          const userTriggerChance = Math.min(
+            1,
+            Math.max(0, Number.parseFloat(form.get("user_trigger_chance") ?? "0") || 0)
+          );
+          const randomPlotCount = Math.max(
+            0,
+            Number.parseInt(form.get("random_plot_count") ?? "1", 10) || 0
+          );
+          const weight = Math.max(
+            0,
+            Number.parseInt(form.get("weight") ?? "10", 10) || 0
+          );
+          const rowsRaw = form.get("rows_json") ?? "[]";
+
+          if (!code || !name) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Mã và Tên thời tiết không được để trống.");
+            return;
+          }
+
+          const { error: wErr } = await supabase.from("discord_weathers").upsert(
+            {
+              code,
+              name,
+              icon,
+              description,
+              duration_seconds: durationSeconds,
+              tick_interval_seconds: tickIntervalSeconds,
+              user_trigger_chance: userTriggerChance,
+              random_plot_count: randomPlotCount,
+              weight,
+            },
+            { onConflict: "code" }
+          );
+
+          if (wErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(`<h3>Lỗi lưu thời tiết: ${escapeHtml(wErr.message)}</h3>`);
+            return;
+          }
+
+          const rows = JSON.parse(rowsRaw) as Array<{
+            mutation_code: string;
+            weight: number;
+            is_active: boolean;
+          }>;
+
+          // Đồng bộ lại bảng discord_weather_mutations cho thời tiết này
+          const { error: delErr } = await supabase
+            .from("discord_weather_mutations")
+            .delete()
+            .eq("weather_code", code);
+
+          if (delErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(`<h3>Lỗi đồng bộ đột biến của thời tiết: ${escapeHtml(delErr.message)}</h3>`);
+            return;
+          }
+
+          const deduped = new Map<
+            string,
+            { weather_code: string; mutation_code: string; weight: number; is_active: boolean }
+          >();
+          for (const r of rows) {
+            const mutCode = String(r.mutation_code ?? "").trim();
+            if (!mutCode) continue;
+            deduped.set(mutCode, {
+              weather_code: code,
+              mutation_code: mutCode,
+              weight: Math.max(0, Number.parseInt(String(r.weight ?? 10), 10) || 0),
+              is_active: Boolean(r.is_active),
+            });
+          }
+
+          if (deduped.size > 0) {
+            const { error: insErr } = await supabase
+              .from("discord_weather_mutations")
+              .insert(Array.from(deduped.values()));
+            if (insErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(`<h3>Lỗi lưu đột biến của thời tiết: ${escapeHtml(insErr.message)}</h3>`);
+              return;
+            }
+          }
+
+          const msg = `Đã lưu cấu hình & ${deduped.size} đột biến cho ${name}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu batch thời tiết:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu hàng loạt thời tiết.");
+        }
+        return;
+      }
+
       // 9B. Lưu cấu hình từng Thời tiết (Tab 6)
       if (
         req.method === "POST" &&
@@ -1555,6 +1776,75 @@ export function startAdminAndHealthServer(): void {
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
         const pwAttr = escapeHtml(pw);
 
+        const buildItemOptions = (selectedCode: string) =>
+          items
+            .map(
+              (i) =>
+                `<option value="${escapeHtml(i.code)}" ${i.code === selectedCode ? "selected" : ""}>${escapeHtml(i.name)} (${escapeHtml(i.code)})</option>`
+            )
+            .join("");
+
+        const packItemsByPack = new Map<string, typeof gachaPackItems>();
+        for (const entry of gachaPackItems) {
+          const arr = packItemsByPack.get(entry.pack_item_code) ?? [];
+          arr.push(entry);
+          packItemsByPack.set(entry.pack_item_code, arr);
+        }
+
+        const packAccordionsHtml = gachaPacks
+          .map((p) => {
+            const def = itemMap.get(p.pack_item_code);
+            const name = def?.name ?? p.pack_item_code;
+            const packEntries = packItemsByPack.get(p.pack_item_code) ?? [];
+            const totalW = weightByPack.get(p.pack_item_code) ?? 0;
+
+            const rowsHtml = packEntries
+              .map((entry) => {
+                const w = Number(entry.weight ?? 0);
+                const pct =
+                  entry.is_active && totalW > 0
+                    ? ((w / totalW) * 100).toFixed(1).replace(/\.0$/, "") + "%"
+                    : "0%";
+                return [
+                  `<tr data-entry-id="${escapeHtml(String(entry.id))}">`,
+                  `  <td><select class="b-reward">${buildItemOptions(String(entry.reward_item_code))}</select></td>`,
+                  `  <td style="width:90px"><input type="number" class="b-qty" min="1" value="${Number(entry.quantity ?? 1)}" /></td>`,
+                  `  <td style="width:105px"><input type="number" class="b-weight" step="0.01" min="0.01" value="${w}" /></td>`,
+                  `  <td style="width:70px;color:#94a3b8">${pct}</td>`,
+                  `  <td style="width:80px;text-align:center"><input type="checkbox" class="b-featured" style="width:auto" ${entry.is_featured ? "checked" : ""} /></td>`,
+                  `  <td style="width:70px;text-align:center"><input type="checkbox" class="b-active" style="width:auto" ${entry.is_active ? "checked" : ""} /></td>`,
+                  '  <td style="width:64px"><button type="button" class="btn-del-row" onclick="removeBatchRow(this)">Xóa</button></td>',
+                  "</tr>",
+                ].join("\n");
+              })
+              .join("\n");
+
+            return [
+              '<details class="acc-item">',
+              `  <summary class="acc-summary">`,
+              `    <span>🎒 <strong>${escapeHtml(name)}</strong> <code style="color:#94a3b8">${escapeHtml(p.pack_item_code)}</code></span>`,
+              `    <span style="color:#94a3b8;font-size:13px">${packEntries.length} vật phẩm • ${p.is_enabled ? '<span class="badge-on">Cho mở</span>' : '<span class="badge-off">Khóa mở</span>'}</span>`,
+              "  </summary>",
+              '  <div class="acc-body">',
+              '    <form method="POST" action="/admin/save-gacha-pack-batch" onsubmit="return submitPackBatch(this)">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="pack_item_code" value="${escapeHtml(p.pack_item_code)}" />`,
+              '      <input type="hidden" name="rows_json" class="batch-rows-json" />',
+              '      <input type="hidden" name="deleted_ids_json" class="batch-del-json" value="[]" />',
+              '      <div style="overflow-x:auto"><table><thead><tr><th>Vật phẩm rơi ra</th><th>Số lượng</th><th>Trọng số</th><th>Tỉ lệ</th><th>Pity 🌟</th><th>Bật</th><th>Xóa</th></tr></thead><tbody class="batch-tbody">',
+              rowsHtml,
+              "      </tbody></table></div>",
+              '      <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">',
+              '        <button type="button" class="btn-add-row" onclick="addPackRewardRow(this)">+ Thêm vật phẩm</button>',
+              '        <button type="submit" class="btn-submit" style="margin-top:0;background:#10b981;color:#fff">💾 Lưu tất cả thay đổi</button>',
+              "      </div>",
+              "    </form>",
+              "  </div>",
+              "</details>",
+            ].join("\n");
+          })
+          .join("\n");
+
         const weatherMap = new Map(weathers.map((w) => [String(w.code), w]));
         const mutMap = new Map(mutationsList.map((m) => [String(m.code), m]));
 
@@ -1630,6 +1920,92 @@ export function startAdminAndHealthServer(): void {
             );
           }
         }
+
+        const wmByWeather = new Map<string, typeof weatherMutations>();
+        for (const wm of weatherMutations) {
+          const wc = String(wm.weather_code);
+          const arr = wmByWeather.get(wc) ?? [];
+          arr.push(wm);
+          wmByWeather.set(wc, arr);
+        }
+
+        const buildMutOptions = (selectedCode: string) =>
+          mutationsList
+            .map(
+              (m) =>
+                `<option value="${escapeHtml(String(m.code))}" ${String(m.code) === selectedCode ? "selected" : ""}>${escapeHtml(String(m.icon ?? "✨"))} ${escapeHtml(String(m.name))} (${escapeHtml(String(m.code))})</option>`
+            )
+            .join("");
+
+        const weatherAccordionsHtml = weathers
+          .map((w) => {
+            const wCode = String(w.code);
+            const isCurrent = wCode === curWeatherCode;
+            const chancePct = Math.round(Number(w.user_trigger_chance ?? 0) * 100);
+            const wmList = wmByWeather.get(wCode) ?? [];
+            const totalW = weatherWeightTotals.get(wCode) ?? 0;
+
+            const mutRowsHtml = wmList
+              .map((wm) => {
+                const mCode = String(wm.mutation_code);
+                const active = wm.is_active !== false;
+                const wVal = Number(wm.weight ?? 0);
+                const pct =
+                  active && totalW > 0
+                    ? ((wVal / totalW) * 100).toFixed(1).replace(/\.0$/, "") + "%"
+                    : "0%";
+                return [
+                  "<tr>",
+                  `  <td><select class="wm-mut">${buildMutOptions(mCode)}</select></td>`,
+                  `  <td style="width:110px"><input type="number" class="wm-weight" min="0" value="${wVal}" /></td>`,
+                  `  <td style="width:75px;color:#94a3b8">${pct}</td>`,
+                  `  <td style="width:70px;text-align:center"><input type="checkbox" class="wm-active" style="width:auto" ${active ? "checked" : ""} /></td>`,
+                  '  <td style="width:64px"><button type="button" class="btn-del-row" onclick="removeBatchRow(this)">Xóa</button></td>',
+                  "</tr>",
+                ].join("\n");
+              })
+              .join("\n");
+
+            return [
+              `<details class="acc-item"${isCurrent ? " open" : ""}>`,
+              '  <summary class="acc-summary">',
+              `    <span>${escapeHtml(String(w.icon ?? "🌤️"))} <strong>${escapeHtml(String(w.name))}</strong> <code style="color:#94a3b8">${escapeHtml(wCode)}</code>${isCurrent ? ' <span class="badge-on">Đang chạy</span>' : ""}</span>`,
+              `    <span style="color:#94a3b8;font-size:13px">${Number(w.duration_seconds ?? 300)}s • tick ${Number(w.tick_interval_seconds ?? 30)}s • ${chancePct}% • ${Number(w.random_plot_count ?? 1)} ô • ${wmList.length} đột biến</span>`,
+              "  </summary>",
+              '  <div class="acc-body">',
+              '    <form method="POST" action="/admin/force-weather" style="margin-bottom:12px">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="weather_code" value="${escapeHtml(wCode)}" />`,
+              '      <button type="submit" style="background:#0284c7;color:#fff;font-weight:700;border:none;padding:7px 14px;border-radius:6px;cursor:pointer;font-size:13px">⚡ Ép bật thời tiết này ngay</button>',
+              "    </form>",
+              '    <form method="POST" action="/admin/save-weather-batch" onsubmit="return submitWeatherBatch(this)">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="weather_code" value="${escapeHtml(wCode)}" />`,
+              '      <input type="hidden" name="rows_json" class="batch-rows-json" />',
+              '      <div class="grid">',
+              `        <div><label>Tên hiển thị</label><input name="name" value="${escapeHtml(String(w.name))}" required /></div>`,
+              `        <div><label>Icon</label><input name="icon" value="${escapeHtml(String(w.icon ?? "🌤️"))}" /></div>`,
+              `        <div><label>Thời lượng (duration_seconds)</label><input type="number" min="10" name="duration_seconds" value="${Number(w.duration_seconds ?? 300)}" required /></div>`,
+              `        <div><label>Chu kỳ tick (tick_interval_seconds)</label><input type="number" min="5" name="tick_interval_seconds" value="${Number(w.tick_interval_seconds ?? 30)}" required /></div>`,
+              `        <div><label>Tỉ lệ/nhịp (user_trigger_chance)</label><input type="number" step="0.01" min="0" max="1" name="user_trigger_chance" value="${Number(w.user_trigger_chance ?? 0)}" required /></div>`,
+              `        <div><label>Số ô roll (random_plot_count)</label><input type="number" min="0" name="random_plot_count" value="${Number(w.random_plot_count ?? 1)}" required /></div>`,
+              `        <div><label>Trọng số (weight)</label><input type="number" min="0" name="weight" value="${Number(w.weight ?? 10)}" required /></div>`,
+              "      </div>",
+              `      <div style="margin-top:10px"><label>Mô tả thời tiết</label><input name="description" value="${escapeHtml(String(w.description ?? ""))}" /></div>`,
+              '      <h4 style="margin:14px 0 8px">Đột biến trong thời tiết này</h4>',
+              '      <div style="overflow-x:auto"><table><thead><tr><th>Đột biến</th><th>Trọng số (weight)</th><th>Tỉ lệ</th><th>Bật</th><th>Xóa</th></tr></thead><tbody class="batch-tbody">',
+              mutRowsHtml,
+              "      </tbody></table></div>",
+              '      <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">',
+              '        <button type="button" class="btn-add-row" onclick="addWeatherMutRow(this)">+ Thêm đột biến</button>',
+              '        <button type="submit" class="btn-submit" style="margin-top:0;background:#10b981;color:#fff">💾 Lưu tất cả thay đổi</button>',
+              "      </div>",
+              "    </form>",
+              "  </div>",
+              "</details>",
+            ].join("\n");
+          })
+          .join("\n");
 
         const weatherMutationRowsHtml = weatherMutations
           .map((wm) => {
@@ -1772,6 +2148,73 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('wm-active').checked = true;",
           "  document.getElementById('wm-form-title').textContent = 'Ghép Đột biến vào Thời tiết (discord_weather_mutations)';",
           "}",
+          "function removeBatchRow(btn) {",
+          "  var tr = btn.closest('tr');",
+          "  var form = btn.closest('form');",
+          "  var entryId = tr.dataset.entryId;",
+          "  if (entryId && form) {",
+          "    var delInput = form.querySelector('.batch-del-json');",
+          "    if (delInput) {",
+          "      var arr = JSON.parse(delInput.value || '[]');",
+          "      arr.push(entryId);",
+          "      delInput.value = JSON.stringify(arr);",
+          "    }",
+          "  }",
+          "  tr.remove();",
+          "}",
+          "function addPackRewardRow(btn) {",
+          "  var form = btn.closest('form');",
+          "  var tbody = form.querySelector('.batch-tbody');",
+          "  var tpl = document.getElementById('tpl-item-options').innerHTML;",
+          "  var tr = document.createElement('tr');",
+          "  tr.innerHTML = '<td><select class=\"b-reward\">' + tpl + '</select></td>' +",
+          "    '<td style=\"width:90px\"><input type=\"number\" class=\"b-qty\" min=\"1\" value=\"1\" /></td>' +",
+          "    '<td style=\"width:105px\"><input type=\"number\" class=\"b-weight\" step=\"0.01\" min=\"0.01\" value=\"10\" /></td>' +",
+          "    '<td style=\"width:70px;color:#94a3b8\">mới</td>' +",
+          "    '<td style=\"width:80px;text-align:center\"><input type=\"checkbox\" class=\"b-featured\" style=\"width:auto\" /></td>' +",
+          "    '<td style=\"width:70px;text-align:center\"><input type=\"checkbox\" class=\"b-active\" style=\"width:auto\" checked /></td>' +",
+          "    '<td style=\"width:64px\"><button type=\"button\" class=\"btn-del-row\" onclick=\"removeBatchRow(this)\">Xóa</button></td>';",
+          "  tbody.appendChild(tr);",
+          "}",
+          "function submitPackBatch(form) {",
+          "  var rows = [];",
+          "  form.querySelectorAll('.batch-tbody tr').forEach(function(tr) {",
+          "    rows.push({",
+          "      id: tr.dataset.entryId || '',",
+          "      reward_item_code: tr.querySelector('.b-reward').value,",
+          "      quantity: parseInt(tr.querySelector('.b-qty').value || '1', 10) || 1,",
+          "      weight: parseFloat(tr.querySelector('.b-weight').value || '10') || 10,",
+          "      is_featured: tr.querySelector('.b-featured').checked,",
+          "      is_active: tr.querySelector('.b-active').checked",
+          "    });",
+          "  });",
+          "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
+          "  return true;",
+          "}",
+          "function addWeatherMutRow(btn) {",
+          "  var form = btn.closest('form');",
+          "  var tbody = form.querySelector('.batch-tbody');",
+          "  var tpl = document.getElementById('tpl-mut-options').innerHTML;",
+          "  var tr = document.createElement('tr');",
+          "  tr.innerHTML = '<td><select class=\"wm-mut\">' + tpl + '</select></td>' +",
+          "    '<td style=\"width:110px\"><input type=\"number\" class=\"wm-weight\" min=\"0\" value=\"10\" /></td>' +",
+          "    '<td style=\"width:75px;color:#94a3b8\">mới</td>' +",
+          "    '<td style=\"width:70px;text-align:center\"><input type=\"checkbox\" class=\"wm-active\" style=\"width:auto\" checked /></td>' +",
+          "    '<td style=\"width:64px\"><button type=\"button\" class=\"btn-del-row\" onclick=\"removeBatchRow(this)\">Xóa</button></td>';",
+          "  tbody.appendChild(tr);",
+          "}",
+          "function submitWeatherBatch(form) {",
+          "  var rows = [];",
+          "  form.querySelectorAll('.batch-tbody tr').forEach(function(tr) {",
+          "    rows.push({",
+          "      mutation_code: tr.querySelector('.wm-mut').value,",
+          "      weight: parseInt(tr.querySelector('.wm-weight').value || '10', 10) || 0,",
+          "      is_active: tr.querySelector('.wm-active').checked",
+          "    });",
+          "  });",
+          "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
+          "  return true;",
+          "}",
           "function editItem(btn) {",
           "  switchTab('items');",
           "  document.getElementById('f-code').value = btn.dataset.code || '';",
@@ -1911,6 +2354,14 @@ export function startAdminAndHealthServer(): void {
           "    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #334155; }",
           "    th { color: #94a3b8; font-weight: 600; }",
           "    .notice { background: #065f46; color: #d1fae5; padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; }",
+          "    .badge-on { background: #065f46; color: #6ee7b7; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }",
+          "    .badge-off { background: #7f1d1d; color: #fca5a5; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; }",
+          "    .acc-item { background: #0f172a; border: 1px solid #334155; border-radius: 10px; margin-bottom: 10px; overflow: hidden; }",
+          "    .acc-summary { padding: 12px 14px; cursor: pointer; display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; background: #1e293b; list-style: none; }",
+          "    .acc-summary:hover { background: #263349; }",
+          "    .acc-body { padding: 14px; border-top: 1px solid #334155; }",
+          "    .btn-add-row { background: #334155; color: #f8fafc; font-weight: 700; border: 1px dashed #64748b; padding: 9px 14px; border-radius: 8px; cursor: pointer; font-size: 13px; }",
+          "    .btn-del-row { background: #ef4444; color: #fff; font-weight: 700; border: none; padding: 6px 10px; border-radius: 6px; cursor: pointer; font-size: 12px; }",
           "  </style>",
           "</head>",
           "<body>",
@@ -2031,26 +2482,11 @@ export function startAdminAndHealthServer(): void {
           '      <div class="card"><h3 style="margin-top:0">Danh sách các loại Túi Hạt Gacha</h3><div style="overflow-x:auto"><table><thead><tr><th>Mã túi</th><th>Tên túi</th><th>Độ hiếm</th><th>Giá Shop</th><th>Bảo hiểm Pity</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>',
           packRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có Túi Hạt nào. Hãy tạo túi đầu tiên ở form phía trên!</td></tr>',
           "      </tbody></table></div></div>",
-          '      <form id="pack-reward-form" class="card" method="POST" action="/admin/save-gacha-pack-item">',
-          '        <h3 id="pack-reward-title" style="margin-top:0">Thêm hoặc Sửa hạt giống bên trong Túi Hạt</h3>',
-          `        <input type="hidden" name="password" value="${pwAttr}" />`,
-          '        <input type="hidden" id="pr-id" name="entry_id" value="" />',
-          '        <div class="grid">',
-          `          <div><label>Chọn Túi Hạt</label><select id="pr-pack" name="pack_item_code" required>${packOptionsHtml}</select></div>`,
-          `          <div><label>Hạt giống / Vật phẩm rơi ra</label><select id="pr-reward" name="reward_item_code" required>${itemOptionsHtml}</select></div>`,
-          '          <div><label>Số lượng nhận</label><input type="number" id="pr-qty" name="quantity" min="1" value="1" required /></div>',
-          '          <div><label>Trọng số tỉ lệ (weight)</label><input type="number" id="pr-weight" name="weight" step="0.01" min="0.01" value="10" required /></div>',
-          "        </div>",
-          '        <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap">',
-          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pr-featured" name="is_featured" style="width:auto" /> Giải cực hiếm 🌟 (áp dụng bảo hiểm Pity)</label>',
-          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="pr-active" name="is_active" checked style="width:auto" /> Đang bật</label>',
-          "        </div>",
-          '        <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Lưu phần thưởng vào túi</button>',
-          '        <button type="button" class="btn-reset" onclick="resetPackRewardForm()">Nhập mới</button>',
-          "      </form>",
-          '      <div class="card"><h3 style="margin-top:0">Tỉ lệ vật phẩm bên trong từng Túi Hạt</h3><div style="overflow-x:auto"><table><thead><tr><th>Thuộc Túi Hạt</th><th>Vật phẩm rơi ra</th><th>Số lượng</th><th>Trọng số</th><th>Tỉ lệ thực tế</th><th>Phân loại</th><th>Thao tác</th></tr></thead><tbody>',
-          packItemRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có vật phẩm nào bên trong các Túi Hạt.</td></tr>',
-          "      </tbody></table></div></div>",
+          '      <div class="card">',
+          '        <h3 style="margin-top:0">Thành phần bên trong từng Túi Hạt (bấm vào túi để mở rộng &amp; chỉnh hàng loạt)</h3>',
+          `        <template id="tpl-item-options">${itemOptionsHtml}</template>`,
+          packAccordionsHtml || '<p style="color:#94a3b8;margin:0">Chưa có Túi Hạt Gacha nào.</p>',
+          "      </div>",
           '      <form class="card" method="POST" action="/admin/save-sink-config">',
           '        <h3 style="margin-top:0">Cấu hình giá mở rộng cấp số nhân (!plant unlock &amp; !showcase expand)</h3>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
@@ -2075,26 +2511,31 @@ export function startAdminAndHealthServer(): void {
           '          <div style="display:flex;align-items:flex-end"><button type="submit" class="btn-submit" style="background:#0284c7;color:#fff;width:100%">Ép đổi thời tiết ngay</button></div>',
           "        </div>",
           "      </form>",
-          '      <form id="weather-form" class="card" method="POST" action="/admin/save-weather">',
-          '        <h3 id="weather-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật cấu hình Thời tiết</h3>',
-          `        <input type="hidden" name="password" value="${pwAttr}" />`,
-          '        <div class="grid">',
-          '          <div><label>Mã thời tiết (code)</label><input id="w-code" name="code" placeholder="vd: mua_linh_lo" required /></div>',
-          '          <div><label>Tên hiển thị</label><input id="w-name" name="name" placeholder="vd: Mưa Linh Lộ" required /></div>',
-          '          <div><label>Icon (emoji)</label><input id="w-icon" name="icon" value="🌤️" /></div>',
-          '          <div><label>Thời lượng (duration_seconds)</label><input id="w-duration" type="number" min="10" name="duration_seconds" value="300" required /></div>',
-          '          <div><label>Chu kỳ tick (tick_interval_seconds)</label><input id="w-tick" type="number" min="5" name="tick_interval_seconds" value="30" required /></div>',
-          '          <div><label>Tỉ lệ trúng mỗi nhịp (user_trigger_chance, 0..1)</label><input id="w-chance" type="number" step="0.01" min="0" max="1" name="user_trigger_chance" value="0.3" required /></div>',
-          '          <div><label>Số ô roll ngẫu nhiên (random_plot_count)</label><input id="w-plots" type="number" min="0" name="random_plot_count" value="1" required /></div>',
-          '          <div><label>Trọng số xuất hiện (weight)</label><input id="w-weight" type="number" min="0" name="weight" value="10" required /></div>',
+          '      <div class="card">',
+          '        <h3 style="margin-top:0">Cấu hình từng Thời tiết &amp; Đột biến bên trong (bấm vào để mở rộng &amp; chỉnh hàng loạt)</h3>',
+          `        <template id="tpl-mut-options">${mutationOptionsHtml}</template>`,
+          weatherAccordionsHtml || '<p style="color:#94a3b8;margin:0">Chưa có cấu hình thời tiết nào.</p>',
+          "      </div>",
+          '      <details class="acc-item" style="margin-bottom:18px">',
+          '        <summary class="acc-summary"><span>➕ <strong>Thêm mới Thời tiết</strong></span><span style="color:#94a3b8;font-size:13px">Bấm để mở form tạo thời tiết mới</span></summary>',
+          '        <div class="acc-body">',
+          '          <form id="weather-form" method="POST" action="/admin/save-weather">',
+          `            <input type="hidden" name="password" value="${pwAttr}" />`,
+          '            <div class="grid">',
+          '              <div><label>Mã thời tiết (code)</label><input id="w-code" name="code" placeholder="vd: mua_linh_lo" required /></div>',
+          '              <div><label>Tên hiển thị</label><input id="w-name" name="name" placeholder="vd: Mưa Linh Lộ" required /></div>',
+          '              <div><label>Icon (emoji)</label><input id="w-icon" name="icon" value="🌤️" /></div>',
+          '              <div><label>Thời lượng (duration_seconds)</label><input id="w-duration" type="number" min="10" name="duration_seconds" value="300" required /></div>',
+          '              <div><label>Chu kỳ tick (tick_interval_seconds)</label><input id="w-tick" type="number" min="5" name="tick_interval_seconds" value="30" required /></div>',
+          '              <div><label>Tỉ lệ trúng mỗi nhịp (user_trigger_chance, 0..1)</label><input id="w-chance" type="number" step="0.01" min="0" max="1" name="user_trigger_chance" value="0.3" required /></div>',
+          '              <div><label>Số ô roll ngẫu nhiên (random_plot_count)</label><input id="w-plots" type="number" min="0" name="random_plot_count" value="1" required /></div>',
+          '              <div><label>Trọng số xuất hiện (weight)</label><input id="w-weight" type="number" min="0" name="weight" value="10" required /></div>',
+          "            </div>",
+          '            <label style="margin-top:10px">Mô tả thời tiết</label><textarea id="w-desc" name="description" rows="2"></textarea>',
+          '            <button type="submit" class="btn-submit">Tạo thời tiết mới</button>',
+          "          </form>",
           "        </div>",
-          '        <label>Mô tả thời tiết</label><textarea id="w-desc" name="description" rows="2"></textarea>',
-          '        <button type="submit" class="btn-submit">Lưu cấu hình thời tiết</button>',
-          '        <button type="button" class="btn-reset" onclick="resetWeatherForm()">Nhập mới</button>',
-          "      </form>",
-          '      <div class="card"><h3 style="margin-top:0">Danh sách Thời tiết (discord_weathers)</h3><div style="overflow-x:auto"><table><thead><tr><th>Thời tiết</th><th>Thời lượng</th><th>Chu kỳ tick</th><th>Tỉ lệ/nhịp</th><th>Số ô roll</th><th>Trọng số</th><th>Thao tác</th></tr></thead><tbody>',
-          weatherRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có cấu hình thời tiết nào.</td></tr>',
-          "      </tbody></table></div></div>",
+          "      </details>",
           '      <form id="mutation-form" class="card" method="POST" action="/admin/save-mutation">',
           '        <h3 id="mutation-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật Đột biến (discord_mutations)</h3>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
@@ -2111,21 +2552,6 @@ export function startAdminAndHealthServer(): void {
           "      </form>",
           '      <div class="card"><h3 style="margin-top:0">Danh sách Đột biến (discord_mutations)</h3><div style="overflow-x:auto"><table><thead><tr><th>Đột biến</th><th>Hệ số cộng giá</th><th>Max/cây</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
           mutationRowsHtml || '<tr><td colspan="5" style="color:#94a3b8">Chưa có đột biến nào.</td></tr>',
-          "      </tbody></table></div></div>",
-          '      <form id="wm-form" class="card" method="POST" action="/admin/save-weather-mutation">',
-          '        <h3 id="wm-form-title" style="margin-top:0">Ghép Đột biến vào Thời tiết (discord_weather_mutations)</h3>',
-          `        <input type="hidden" name="password" value="${pwAttr}" />`,
-          '        <div class="grid">',
-          `          <div><label>Thời tiết (weather_code)</label><select id="wm-weather" name="weather_code" required>${weatherOptionsHtml || '<option value="">Chưa có thời tiết</option>'}</select></div>`,
-          `          <div><label>Đột biến (mutation_code)</label><select id="wm-mutation" name="mutation_code" required>${mutationOptionsHtml || '<option value="">Chưa có đột biến</option>'}</select></div>`,
-          '          <div><label>Trọng số (weight)</label><input id="wm-weight" type="number" min="0" name="weight" value="10" required /></div>',
-          '          <div style="display:flex;align-items:flex-end;padding-bottom:8px"><label class="inline-check" style="margin:0"><input id="wm-active" type="checkbox" name="is_active" value="1" checked /> Đang bật (is_active)</label></div>',
-          "        </div>",
-          '        <button type="submit" class="btn-submit">Lưu ghép thời tiết - đột biến</button>',
-          '        <button type="button" class="btn-reset" onclick="resetWeatherMutationForm()">Nhập mới</button>',
-          "      </form>",
-          '      <div class="card"><h3 style="margin-top:0">Bảng discord_weather_mutations</h3><div style="overflow-x:auto"><table><thead><tr><th>Thời tiết</th><th>Đột biến</th><th>Trọng số</th><th>Tỉ lệ thực tế</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>',
-          weatherMutationRowsHtml || '<tr><td colspan="6" style="color:#94a3b8">Chưa có dữ liệu ghép thời tiết - đột biến nào.</td></tr>',
           "      </tbody></table></div></div>",
           "    </div>",
           "  </div>",
