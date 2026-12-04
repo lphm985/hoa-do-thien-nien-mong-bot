@@ -13,6 +13,12 @@ import {
   formatItemName,
   getItemByCode,
 } from "../items.js";
+import {
+  calcMutationPriceMultiplier,
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { getShopSnapshot } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
@@ -28,7 +34,8 @@ type ShowcaseRow = {
   display_id: string;
   item_code: string;
   weight_kg: number | null;
-  mutation: string;
+  mutation?: string | null;
+  mutations?: string[] | null;
   quantity: number;
 };
 
@@ -59,13 +66,14 @@ export async function getUserMaxShowcaseSlots(
 }
 
 export async function buildShowcaseLines(discordId: string): Promise<string[]> {
-  const [{ data: rowsData }, shopSnapshot] = await Promise.all([
+  const [{ data: rowsData }, shopSnapshot, mutMap] = await Promise.all([
     supabase
       .from("discord_user_showcase")
-      .select("display_id, item_code, weight_kg, mutation, quantity")
+      .select("*")
       .eq("discord_id", discordId)
       .order("showcased_at", { ascending: false }),
     getShopSnapshot(),
+    getMutationMap().catch(() => new Map()),
   ]);
 
   const rows = (rowsData ?? []) as ShowcaseRow[];
@@ -78,21 +86,57 @@ export async function buildShowcaseLines(discordId: string): Promise<string[]> {
       const def = await getItemByCode(r.item_code);
       const formatted = formatItemName(def?.name ?? r.item_code, def?.rarity);
       const qtyPrefix = r.quantity > 1 ? `\`x${r.quantity}\` ` : "";
-      const mutStr = r.mutation ? ` [${r.mutation}]` : "";
 
-      if (r.weight_kg !== null && def && def.baseKg > 0) {
+      const mutCodes = extractMutationCodes(r);
+      const mutBadge = formatMutationBadges(mutCodes, mutMap);
+      const mutMult = calcMutationPriceMultiplier(mutCodes, mutMap);
+
+      const shopInfo = shopMap.get(r.item_code);
+      const hasWeight =
+        r.weight_kg !== null &&
+        r.weight_kg !== undefined &&
+        def &&
+        def.baseKg > 0;
+
+      // Dòng 1: Tên, kg, hệ số, ID
+      let line1 = `• ${qtyPrefix}${formatted} • \`#${r.display_id}\``;
+      let totalPrice = 0;
+
+      if (hasWeight) {
         const w = Number(r.weight_kg);
         const ratio = (w / def.baseKg).toFixed(2);
-        const shopInfo = shopMap.get(r.item_code);
-        const val =
-          shopInfo && shopInfo.sellPrice > 0
-            ? calcWeightedPrice(shopInfo.sellPrice, w, def.baseKg)
-            : 0;
-        const valStr = val > 0 ? ` • **${val}**đ` : "";
-        return `• ${qtyPrefix}${formatted} — **${w}kg** *(${ratio}x)*${mutStr}${valStr} • \`#${r.display_id}\``;
+        line1 = `• ${qtyPrefix}${formatted} — **${w}kg** — \`${ratio}x\` — \`#${r.display_id}\``;
+
+        if (shopInfo && shopInfo.sellPrice > 0) {
+          const baseWeighted = calcWeightedPrice(
+            shopInfo.sellPrice,
+            w,
+            def.baseKg
+          );
+          totalPrice = Math.max(1, Math.round(baseWeighted * mutMult));
+        }
+      } else if (shopInfo && shopInfo.sellPrice > 0) {
+        totalPrice = Math.max(
+          1,
+          Math.round(shopInfo.sellPrice * Math.max(1, Number(r.quantity ?? 1)) * mutMult)
+        );
       }
 
-      return `• ${qtyPrefix}${formatted}${mutStr} • \`#${r.display_id}\``;
+      const lines = [line1];
+
+      // Dòng 2: Mutation (chỉ xuống hàng nếu có)
+      if (mutBadge) {
+        lines.push(`  ↳ Đột biến: ${mutBadge}`);
+      }
+
+      // Dòng 3: Giá tiền
+      lines.push(
+        totalPrice > 0
+          ? `  ↳ Giá trị: **${totalPrice.toLocaleString("vi-VN")}** điểm`
+          : `  ↳ Giá trị: *Không định giá*`
+      );
+
+      return lines.join("\n");
     })
   );
 }
