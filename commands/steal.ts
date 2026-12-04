@@ -37,7 +37,6 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // Loại bỏ mention <@...> và lấy danh sách số ô
   const cleanedArgs = message.content
     .trim()
     .replace(/^!(?:steal|trom)\b/i, "")
@@ -72,7 +71,6 @@ export async function execute(message: Message): Promise<void> {
 
   const slots = [...slotSet].sort((a, b) => a - b);
 
-  // Kiểm tra cooldown
   const now = Date.now();
   const lastAt = stealCooldownMap.get(message.author.id) ?? 0;
   const remainMs = STEAL_COOLDOWN_MS - (now - lastAt);
@@ -109,6 +107,9 @@ export async function execute(message: Message): Promise<void> {
       item_code: string;
       item_name: string;
       quantity: number;
+      weight_kg?: number | string | null;
+      base_kg?: number | string | null;
+      display_id?: string | null;
     }>;
   } | null;
 
@@ -133,7 +134,6 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // Đặt cooldown sau khi đã quay kết quả thật
   stealCooldownMap.set(message.author.id, Date.now());
 
   const rate = res.success_rate ?? calcStealSuccessRate(slots.length);
@@ -153,23 +153,19 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // Gom nhóm sản lượng theo từng loại nông sản nếu trộm nhiều ô cùng loại
-  const summaryMap = new Map<string, { name: string; quantity: number }>();
+  const lootLines: string[] = [];
   for (const it of res.items ?? []) {
-    const prev = summaryMap.get(it.item_code);
-    if (prev) {
-      prev.quantity += it.quantity;
-    } else {
-      summaryMap.set(it.item_code, {
-        name: it.item_name,
-        quantity: it.quantity,
-      });
-    }
-  }
+    const weightNum = Number(it.weight_kg ?? 0);
+    const kgText =
+      weightNum > 0 ? ` — \`${weightNum.toFixed(1)}kg\`` : "";
+    const idText = it.display_id ? ` (\`#${it.display_id}\`)` : "";
+    const qtyText =
+      weightNum <= 0 && Number(it.quantity ?? 1) > 1
+        ? ` ×**${it.quantity}**`
+        : "";
 
-  const lootLines = [...summaryMap.values()].map(
-    (entry) => `• **${entry.name}** ×**${entry.quantity}**`
-  );
+    lootLines.push(`• Ô #${it.slot}: **${it.item_name}**${kgText}${idText}${qtyText}`);
+  }
 
   const successEmbed = new EmbedBuilder()
     .setColor(0x10b981)
@@ -184,5 +180,4 @@ export async function execute(message: Message): Promise<void> {
     .setTimestamp();
 
   await message.reply({ embeds: [successEmbed] });
-    }
-      
+}
