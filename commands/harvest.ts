@@ -73,10 +73,10 @@ export async function execute(message: Message): Promise<void> {
     }
   }
 
-  // Đọc trước mutations trên các ô ruộng trước khi RPC thu hoạch làm trống ô
+  // Đọc trước mutations & is_locked trên các ô ruộng trước khi RPC thu hoạch làm trống ô
   let prePlotsQuery = supabase
     .from("discord_farm_plots")
-    .select("plot_index, mutations")
+    .select("plot_index, mutations, is_locked")
     .eq("discord_id", message.author.id)
     .not("seed_item_code", "is", null);
 
@@ -84,15 +84,59 @@ export async function execute(message: Message): Promise<void> {
     prePlotsQuery = prePlotsQuery.in("plot_index", plotIndices);
   }
 
-  const { data: prePlotsData } = await prePlotsQuery;
+  let { data: prePlotsData, error: prePlotsErr } = await prePlotsQuery;
+  if (prePlotsErr) {
+    let fallbackQuery = supabase
+      .from("discord_farm_plots")
+      .select("plot_index, mutations")
+      .eq("discord_id", message.author.id)
+      .not("seed_item_code", "is", null);
+    if (plotIndices && plotIndices.length > 0) {
+      fallbackQuery = fallbackQuery.in("plot_index", plotIndices);
+    }
+    const fb = await fallbackQuery;
+    prePlotsData = fb.data as typeof prePlotsData;
+  }
+
   const plotMutationsMap = new Map<number, string[]>();
+  const lockedPlots: number[] = [];
+  const unlockedPlantedPlots: number[] = [];
+
   for (const row of (prePlotsData ?? []) as Array<{
     plot_index: number;
     mutations?: string[] | null;
+    is_locked?: boolean | null;
   }>) {
+    const idx = Number(row.plot_index);
+    if (row.is_locked) {
+      lockedPlots.push(idx);
+    } else {
+      unlockedPlantedPlots.push(idx);
+    }
     const muts = extractMutationCodes({ mutations: row.mutations });
     if (muts.length > 0) {
-      plotMutationsMap.set(Number(row.plot_index), muts);
+      plotMutationsMap.set(idx, muts);
+    }
+  }
+
+  if (lockedPlots.length > 0) {
+    const lockedSet = new Set(lockedPlots);
+    if (plotIndices && plotIndices.length > 0) {
+      plotIndices = plotIndices.filter((idx) => !lockedSet.has(idx));
+      if (plotIndices.length === 0) {
+        await message.reply(
+          `🔐 Các ô bạn chọn (**${lockedPlots.map((n) => `#${n}`).join(", ")}**) đều đang được khóa thu hoạch! Dùng \`!plant lock <stt>\` để mở khóa trước.`
+        );
+        return;
+      }
+    } else {
+      if (unlockedPlantedPlots.length === 0) {
+        await message.reply(
+          `🔐 Tất cả các ô ruộng đang trồng (**${lockedPlots.map((n) => `#${n}`).join(", ")}**) đều đang được khóa thu hoạch! Dùng \`!plant lock <stt>\` để mở khóa.`
+        );
+        return;
+      }
+      plotIndices = unlockedPlantedPlots;
     }
   }
 
@@ -192,8 +236,16 @@ export async function execute(message: Message): Promise<void> {
     rewardLines.push(`• \`x${qty}\` ${formatted}`);
   }
 
+  const lockedNote =
+    lockedPlots.length > 0
+      ? `\n🔐 Đã bỏ qua các ô đang khóa: **${lockedPlots
+          .sort((a, b) => a - b)
+          .map((n) => `#${n}`)
+          .join(", ")}**.`
+      : "";
+
   await message.reply(
     `🌾 Thu hoạch thành công các ô: **${harvestedPlots.map((n) => `#${n}`).join(", ")}**!\n` +
-      `Nông sản nhận được vào kho:\n${rewardLines.join("\n")}`
+      `Nông sản nhận được vào kho:\n${rewardLines.join("\n")}${lockedNote}`
   );
 }

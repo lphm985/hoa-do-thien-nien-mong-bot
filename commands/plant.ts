@@ -1,14 +1,19 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import { findItemByCodeOrName, getItemByCode } from "../items.js";
+import {
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
   name: "plant",
   aliases: ["farm"],
-  command: "!plant [stt | unlock | info <stt>]",
+  command: "!plant [stt | unlock | info <stt> | mutations | lock <stt>]",
   description:
-    "Xem lưới ruộng (✅/❌/🔒), kiểm tra chi tiết từng ô, mở khóa ruộng bằng điểm hoặc gieo hạt giống.",
+    "Xem lưới ruộng (✅/❌/🔒/🔐), kiểm tra đột biến (!plant mutations), khóa thu hoạch (!plant lock), mở khóa ruộng hoặc gieo hạt giống.",
 };
 
 const MAX_PLOTS = 20;
@@ -19,6 +24,8 @@ type PlotRow = {
   seed_item_code: string | null;
   planted_at: string | null;
   ready_at: string | null;
+  mutations?: string[] | null;
+  is_locked?: boolean | null;
 };
 
 type UnlockResult = {
@@ -120,7 +127,7 @@ async function getUserFarmState(discordId: string): Promise<{
       .maybeSingle(),
     supabase
       .from("discord_farm_plots")
-      .select("plot_index, seed_item_code, planted_at, ready_at")
+      .select("plot_index, seed_item_code, planted_at, ready_at, mutations, is_locked")
       .eq("discord_id", discordId)
       .order("plot_index", { ascending: true }),
   ]);
@@ -156,7 +163,11 @@ export async function execute(message: Message): Promise<void> {
           rowIcons.push("🔒");
         } else {
           const plot = plotsMap.get(i);
-          rowIcons.push(plot && plot.seed_item_code ? "✅" : "❌");
+          if (plot && plot.seed_item_code) {
+            rowIcons.push(plot.is_locked ? "🔐" : "✅");
+          } else {
+            rowIcons.push("❌");
+          }
         }
       }
 
@@ -178,13 +189,15 @@ export async function execute(message: Message): Promise<void> {
       )
       .setThumbnail(message.author.displayAvatarURL({ size: 256 }))
       .setDescription(
-        `✅ Đã trồng  |  ❌ Chưa trồng  |  🔒 Khóa\n\n` +
+        `✅ Đã trồng  |  🔐 Khóa thu hoạch  |  ❌ Chưa trồng  |  🔒 Chưa mở\n\n` +
           gridLines.join("\n")
       )
       .addFields({
         name: "Thao tác nhanh",
         value:
           "• Xem chi tiết 1 ô: `!plant info <stt>`\n" +
+          "• Xem cây có đột biến: `!plant mutations`\n" +
+          "• Khóa/mở khóa thu hoạch: `!plant lock <stt>`\n" +
           "• Gieo hạt: `!plant <stt> <hạt_giống>` (vd: `!plant 1-3,5 thanh thuy hat`)\n" +
           "• Thu hoạch: `!harvest` hoặc `!harvest 1-3,5`",
         inline: false,
@@ -193,6 +206,159 @@ export async function execute(message: Message): Promise<void> {
       .setTimestamp();
 
     await message.reply({ embeds: [embed] });
+    return;
+  }
+
+  // 1B. Kiểm tra nhanh các ô ruộng đang có đột biến (!plant mutations)
+  if (/^(mutations?|dotbien|mut)$/i.test(rawArgs)) {
+    const [{ plotsMap }, mutMap] = await Promise.all([
+      getUserFarmState(message.author.id),
+      getMutationMap(),
+    ]);
+
+    const mutatedPlots = Array.from(plotsMap.values())
+      .filter((p) => {
+        if (!p.seed_item_code) return false;
+        return extractMutationCodes({ mutations: p.mutations }).length > 0;
+      })
+      .sort((a, b) => a.plot_index - b.plot_index);
+
+    if (mutatedPlots.length === 0) {
+      await message.reply(
+        "Hiện chưa có ô ruộng nào đang trồng có đột biến. Bạn có thể thu hoạch bình thường bằng `!harvest`."
+      );
+      return;
+    }
+
+    const nowMs = Date.now();
+    const lines = await Promise.all(
+      mutatedPlots.map(async (p) => {
+        const seedDef = p.seed_item_code
+          ? await getItemByCode(p.seed_item_code)
+          : null;
+        const seedName = seedDef?.name ?? p.seed_item_code ?? "Không rõ";
+        const muts = extractMutationCodes({ mutations: p.mutations });
+        const badges = formatMutationBadges(muts, mutMap);
+
+        let statusText = "⏳ Đang lớn";
+        if (p.ready_at) {
+          const readyMs = new Date(p.ready_at).getTime();
+          if (readyMs <= nowMs) {
+            statusText = "✅ Đã chín";
+          } else {
+            const readyTs = Math.floor(readyMs / 1000);
+            statusText = `⏳ Chín <t:${readyTs}:R>`;
+          }
+        }
+
+        const lockTag = p.is_locked ? " 🔐" : "";
+        return `• **Ô #${p.plot_index}**${lockTag}: **${seedName}** (${statusText})\n  ↳ ${badges}`;
+      })
+    );
+
+    const embed = new EmbedBuilder()
+      .setColor(0xa855f7)
+      .setTitle(
+        `✨ Ruộng Có Đột Biến — ${message.member?.displayName ?? message.author.displayName}`
+      )
+      .setDescription(lines.join("\n"))
+      .setFooter({
+        text: "Dùng !harvest <stt> để thu hoạch riêng từng ô, tránh thu hoạch nhầm ô đang giữ!",
+      })
+      .setTimestamp();
+
+    await message.reply({ embeds: [embed] });
+    return;
+  }
+
+  // 1C. Khóa / mở khóa thu hoạch ô ruộng (!plant lock <stt> hoặc !plant lock off <stt>)
+  const lockMatch = rawArgs.match(/^lock(?:\s+(.+))?$/i);
+  if (lockMatch) {
+    const lockArgs = (lockMatch[1] ?? "").trim();
+    const { unlockedPlots, plotsMap } = await getUserFarmState(message.author.id);
+
+    if (!lockArgs) {
+      const lockedPlots = Array.from(plotsMap.values())
+        .filter((p) => p.is_locked)
+        .sort((a, b) => a.plot_index - b.plot_index);
+
+      if (lockedPlots.length === 0) {
+        await message.reply(
+          "Hiện chưa có ô ruộng nào bị khóa thu hoạch.\nDùng `!plant lock <stt>` (vd: `!plant lock 1-3,5`) để khóa ô không muốn thu hoạch (lưu ý: người khác vẫn có thể `!steal` ô đã khóa)."
+        );
+        return;
+      }
+
+      const lines = await Promise.all(
+        lockedPlots.map(async (p) => {
+          const seedDef = p.seed_item_code
+            ? await getItemByCode(p.seed_item_code)
+            : null;
+          const label = seedDef?.name ?? p.seed_item_code ?? "Ô trống";
+          return `• **Ô #${p.plot_index}**: ${label}`;
+        })
+      );
+
+      await message.reply(
+        `🔐 **Các ô ruộng đang khóa thu hoạch** *(vẫn có thể bị trộm)*:\n${lines.join("\n")}\n\nGõ \`!plant lock <stt>\` lần nữa để mở khóa.`
+      );
+      return;
+    }
+
+    let forceUnlock = false;
+    let specPart = lockArgs;
+    const offMatch = lockArgs.match(/^(?:off|mo|unlock|open)\s+(.+)$/i);
+    if (offMatch) {
+      forceUnlock = true;
+      specPart = offMatch[1].trim();
+    }
+
+    const targetIndices = parsePlotIndices(specPart);
+    if (!targetIndices || targetIndices.length === 0) {
+      await message.reply(
+        `Định dạng số thứ tự ô ruộng không hợp lệ (\`${specPart}\`). Hãy dùng dạng \`1\`, \`1-4\` hoặc \`1,3,5\`.`
+      );
+      return;
+    }
+
+    const validIndices = targetIndices.filter((idx) => idx <= unlockedPlots);
+    if (validIndices.length === 0) {
+      await message.reply(
+        `Các ô bạn chọn đều chưa được mở khóa (hiện bạn có **${unlockedPlots}** ô).`
+      );
+      return;
+    }
+
+    const allAlreadyLocked = validIndices.every(
+      (idx) => plotsMap.get(idx)?.is_locked === true
+    );
+    const nextLocked = forceUnlock ? false : !allAlreadyLocked;
+
+    const { error: lockErr } = await supabase
+      .from("discord_farm_plots")
+      .update({ is_locked: nextLocked })
+      .eq("discord_id", message.author.id)
+      .in("plot_index", validIndices);
+
+    if (lockErr) {
+      console.error("Lỗi cập nhật is_locked trên discord_farm_plots:", lockErr);
+      await message.reply(
+        "Có lỗi khi cập nhật trạng thái khóa ô ruộng (kiểm tra cột `is_locked` trên bảng `discord_farm_plots`)."
+      );
+      return;
+    }
+
+    const idxText = validIndices.map((n) => `#${n}`).join(", ");
+    if (nextLocked) {
+      await message.reply(
+        `🔐 Đã **khóa thu hoạch** các ô: **${idxText}**!\n` +
+          `Khi dùng \`!harvest\` hệ thống sẽ tự bỏ qua các ô này (nhưng người khác vẫn có thể \`!steal\`). Gõ lại \`!plant lock ${specPart}\` để mở khóa.`
+      );
+    } else {
+      await message.reply(
+        `🔓 Đã **mở khóa thu hoạch** các ô: **${idxText}**! Bạn có thể thu hoạch bình thường bằng \`!harvest\`.`
+      );
+    }
     return;
   }
 
