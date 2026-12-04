@@ -8,12 +8,7 @@ import {
   type Message,
 } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import {
-  findItemByCodeOrName,
-  formatItemName,
-  getItemByCode,
-} from "../items.js";
-import { getGachaPackCodeSet, handlePackShopCommand } from "../packShop.js";
+import { formatItemName, grantItemToUser } from "../items.js";
 import { getShopSnapshot } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
@@ -23,7 +18,7 @@ export const commandInfo: CommandMeta = {
   command:
     "!shop [tui | biendong | mua | ban | hat | nongsan | <tên_item>] • !shop buy <item> [sl] • !shop sell <item|#ID> [sl|all]",
   description:
-    "Xem cửa hàng nông sản/hạt giống, lọc theo danh mục hoặc biến động giá, mua và bán vật phẩm.",
+    "Xem cửa hàng nông sản/hạt giống, lọc theo danh mục hoặc biến động giá, mua túi hạt và giao dịch vật phẩm.",
 };
 
 type ShopFilterMode =
@@ -33,6 +28,19 @@ type ShopFilterMode =
   | "sellable"
   | "seeds"
   | "crops";
+
+type FullItemRow = {
+  code: string;
+  name: string;
+  rarity: string;
+  description: string | null;
+  base_kg: number | null;
+  base_price: number | null;
+  base_sell_price: number | null;
+  shop_buy_enabled: boolean | null;
+  shop_sell_enabled: boolean | null;
+  is_active: boolean | null;
+};
 
 type MergedShopEntry = {
   code: string;
@@ -53,12 +61,28 @@ type UserCropRow = {
   id?: string | number;
   discord_id: string;
   item_code: string;
-  weight_kg: number;
+  weight_kg: number | null;
   mutation?: string | null;
-  quantity: number;
+  quantity?: number | null;
   display_id?: string | null;
   is_locked?: boolean | null;
   in_showcase?: boolean | null;
+  is_showcased?: boolean | null;
+};
+
+type PackShopRow = {
+  pack_item_code: string;
+  is_enabled: boolean;
+  pity_threshold: number;
+  sort_order: number;
+};
+
+type PackRewardPreview = {
+  pack_item_code: string;
+  reward_item_code: string;
+  quantity: number;
+  weight: number;
+  is_featured: boolean;
 };
 
 const ITEMS_PER_PAGE = 8;
@@ -74,12 +98,17 @@ const FILTER_LABELS: Record<ShopFilterMode, string> = {
 
 function normalizeText(input: string): string {
   return input
+    .normalize("NFC")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+}
+
+function removeAccents(input: string): string {
+  return normalizeText(input)
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "")
-    .replace(/đ/g, "d")
-    .replace(/Đ/g, "D")
-    .toLowerCase()
-    .trim();
+    .replace(/đ/g, "d");
 }
 
 function formatSeconds(sec: number): string {
@@ -87,6 +116,55 @@ function formatSeconds(sec: number): string {
   const mins = Math.floor(sec / 60);
   const rem = sec % 60;
   return rem > 0 ? `${mins}p ${rem}s` : `${mins} phút`;
+}
+
+// Truy vấn trực tiếp discord_items để lấy đủ base_kg, giá và không bỏ sót item có is_active = false
+async function fetchAllItemsMap(): Promise> {
+  const { data, error } = await supabase
+    .from("discord_items")
+    .select(
+      "code, name, rarity, description, base_kg, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled, is_active"
+    );
+
+  if (error) {
+    console.error("Lỗi tải discord_items trong shop:", error);
+    return new Map();
+  }
+
+  return new Map(
+    ((data ?? []) as FullItemRow[]).map((row) => [row.code, row])
+  );
+}
+
+async function getFullItemByCode(
+  code: string
+): Promise<FullItemRow | undefined> {
+  const map = await fetchAllItemsMap();
+  return map.get(code);
+}
+
+async function findFullItemByCodeOrName(
+  query: string
+): Promise<FullItemRow | undefined> {
+  const cleaned = normalizeText(query);
+  if (!cleaned) return undefined;
+
+  const noAccentQuery = removeAccents(query);
+  const items = Array.from((await fetchAllItemsMap()).values());
+
+  return (
+    items.find((it) => normalizeText(it.code) === cleaned) ??
+    items.find((it) => normalizeText(it.name) === cleaned) ??
+    items.find((it) => removeAccents(it.name) === noAccentQuery) ??
+    items.find((it) => removeAccents(it.name).includes(noAccentQuery))
+  );
+}
+
+async function getGachaPackCodeSet(): Promise<Set<string>> {
+  const { data } = await supabase
+    .from("discord_gacha_packs")
+    .select("pack_item_code");
+  return new Set((data ?? []).map((r) => String(r.pack_item_code)));
 }
 
 async function getUserPoints(discordId: string): Promise<number> {
@@ -112,29 +190,237 @@ async function updateUserPoints(
   return !error;
 }
 
+async function handlePackShopCommand(message: Message): Promise<void> {
+  const [
+    { data: packsData },
+    itemMap,
+    { data: rewardsData },
+    { data: statsData },
+    { data: invData },
+  ] = await Promise.all([
+    supabase
+      .from("discord_gacha_packs")
+      .select("pack_item_code, is_enabled, pity_threshold, sort_order")
+      .eq("is_enabled", true)
+      .order("sort_order", { ascending: true }),
+    fetchAllItemsMap(),
+    supabase
+      .from("discord_gacha_pack_items")
+      .select("pack_item_code, reward_item_code, quantity, weight, is_featured")
+      .eq("is_active", true)
+      .gt("weight", 0)
+      .order("weight", { ascending: false }),
+    supabase
+      .from("discord_pray_stats")
+      .select("pray_points")
+      .eq("discord_id", message.author.id)
+      .maybeSingle(),
+    supabase
+      .from("discord_user_items")
+      .select("item_code, quantity")
+      .eq("discord_id", message.author.id)
+      .gt("quantity", 0),
+  ]);
+
+  const packs = (packsData ?? []) as PackShopRow[];
+  const invMap = new Map(
+    (invData ?? []).map((r) => [r.item_code, Number(r.quantity)])
+  );
+  const userPoints = Number(statsData?.pray_points ?? 0);
+
+  const rewardsByPack = new Map<string, PackRewardPreview[]>();
+  for (const r of (rewardsData ?? []) as PackRewardPreview[]) {
+    const arr = rewardsByPack.get(r.pack_item_code) ?? [];
+    arr.push(r);
+    rewardsByPack.set(r.pack_item_code, arr);
+  }
+
+  const sellablePacks = packs.filter((p) => {
+    const def = itemMap.get(p.pack_item_code);
+    return (
+      def &&
+      def.shop_buy_enabled !== false &&
+      Number(def.base_price ?? 0) > 0
+    );
+  });
+
+  const embed = new EmbedBuilder()
+    .setColor(0xa855f7)
+    .setTitle("🎒 Cửa Hàng Túi Hạt Gacha")
+    .setDescription(
+      `Điểm hiện có của bạn: **${userPoints}** điểm\n` +
+        `*Mua túi hạt xong dùng \`!open <mã_túi>\` để mở, hoặc \`!open info <mã_túi>\` xem tỉ lệ chi tiết.*`
+    )
+    .setFooter({
+      text: "Mua nhanh: !shop buy <mã_túi> <số_lượng> • Mở túi: !open",
+      iconURL: message.client.user?.displayAvatarURL(),
+    })
+    .setTimestamp();
+
+  if (sellablePacks.length === 0) {
+    embed.addFields({
+      name: "Danh sách Túi Hạt",
+      value:
+        "*Hiện chưa có Túi Hạt nào được mở bán. Hãy tạo túi ở tab **Túi Hạt** trên trang `/admin`!*",
+      inline: false,
+    });
+    await message.reply({ embeds: [embed] });
+    return;
+  }
+
+  for (const p of sellablePacks) {
+    const def = itemMap.get(p.pack_item_code)!;
+    const price = Number(def.base_price);
+    const owned = invMap.get(p.pack_item_code) ?? 0;
+    const pool = rewardsByPack.get(p.pack_item_code) ?? [];
+    const totalW = pool.reduce((s, r) => s + Number(r.weight), 0);
+
+    const previewNames = pool.slice(0, 4).map((r) => {
+      const rDef = itemMap.get(r.reward_item_code);
+      const pct =
+        totalW > 0
+          ? ((Number(r.weight) / totalW) * 100).toFixed(1).replace(/\.0$/, "")
+          : "0";
+      return `${rDef?.name ?? r.reward_item_code} (${pct}%)`;
+    });
+
+    const pityStr =
+      p.pity_threshold > 0
+        ? ` • Bảo hiểm 🌟: **${p.pity_threshold}** lần`
+        : "";
+    const previewStr =
+      previewNames.length > 0
+        ? `\nGồm: ${previewNames.join(", ")}${pool.length > 4 ? "..." : ""}`
+        : "";
+
+    embed.addFields({
+      name: `${formatItemName(def.name, def.rarity)} (\`${def.code}\`) — **${price}**đ / túi`,
+      value:
+        `${def.description ? `*${def.description}*\n` : ""}` +
+        `Đang có trong kho: **x${owned}**${pityStr}${previewStr}`,
+      inline: false,
+    });
+  }
+
+  const buyOptions: Array<{
+    label: string;
+    description: string;
+    value: string;
+  }> = [];
+
+  for (const p of sellablePacks) {
+    const def = itemMap.get(p.pack_item_code)!;
+    const price = Number(def.base_price);
+    for (const qty of [1, 5, 10]) {
+      if (buyOptions.length >= 25) break;
+      const totalCost = price * qty;
+      buyOptions.push({
+        label: `Mua x${qty} ${def.name} (${totalCost}đ)`,
+        description: `Mã: ${def.code} • Đơn giá: ${price}đ`,
+        value: `${def.code}:${qty}:${totalCost}`,
+      });
+    }
+  }
+
+  const components: ActionRowBuilder<StringSelectMenuBuilder>[] = [];
+  if (buyOptions.length > 0) {
+    components.push(
+      new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
+        new StringSelectMenuBuilder()
+          .setCustomId(`packshop_buy_${message.id}`)
+          .setPlaceholder("🛒 Chọn gói Túi Hạt muốn mua nhanh...")
+          .addOptions(buyOptions)
+      )
+    );
+  }
+
+  const sentMsg = await message.reply({
+    embeds: [embed],
+    components,
+  });
+
+  if (components.length === 0) return;
+
+  const collector = sentMsg.createMessageComponentCollector({
+    componentType: ComponentType.StringSelect,
+    time: 60_000,
+  });
+
+  collector.on("collect", async (interaction) => {
+    if (interaction.user.id !== message.author.id) {
+      await interaction.reply({
+        content:
+          "Bảng mua hàng này không phải của bạn. Hãy gõ `!shop tui` nhé.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const [packCode, qtyStr, costStr] = interaction.values[0].split(":");
+    const qty = Number.parseInt(qtyStr, 10) || 1;
+    const totalCost = Number.parseInt(costStr, 10) || 0;
+
+    const curPoints = await getUserPoints(message.author.id);
+    if (curPoints < totalCost) {
+      await interaction.reply({
+        content: `Bạn không đủ điểm để mua (cần **${totalCost}** điểm, hiện có **${curPoints}** điểm).`,
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const deducted = await updateUserPoints(
+      message.author.id,
+      curPoints - totalCost
+    );
+    if (!deducted) {
+      await interaction.reply({
+        content: "Có lỗi khi trừ điểm, thử lại sau nhé.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const granted = await grantItemToUser(message.author.id, packCode, qty);
+    if (!granted.ok) {
+      await updateUserPoints(message.author.id, curPoints);
+      await interaction.reply({
+        content: "Có lỗi khi thêm Túi Hạt vào kho, đã hoàn lại điểm.",
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const def = await getFullItemByCode(packCode);
+    const formatted = formatItemName(def?.name ?? packCode, def?.rarity);
+
+    await interaction.update({
+      content:
+        `✅ Mua thành công \`x${qty}\` ${formatted} (đã trừ **${totalCost}** điểm, còn lại **${curPoints - totalCost}** điểm)!\n` +
+        `Gõ \`!open ${packCode} ${qty}\` để mở ngay nhé!`,
+      components: [],
+    });
+  });
+
+  collector.on("end", async () => {
+    await sentMsg.edit({ components: [] }).catch(() => {});
+  });
+}
+
 async function loadRegularShopEntries(): Promise<{
   entries: MergedShopEntry[];
   cycleSeconds: number;
 }> {
-  const [
-    snapshot,
-    packCodeSet,
-    { data: itemsData },
-    { data: recipesData },
-  ] = await Promise.all([
-    getShopSnapshot(),
-    getGachaPackCodeSet(),
-    supabase
-      .from("discord_items")
-      .select(
-        "code, name, rarity, description, base_kg, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
-      ),
-    supabase
-      .from("discord_crop_recipes")
-      .select("seed_item_code, harvest_item_code"),
-  ]);
+  const [snapshot, packCodeSet, itemMetaMap, { data: recipesData }] =
+    await Promise.all([
+      getShopSnapshot(),
+      getGachaPackCodeSet(),
+      fetchAllItemsMap(),
+      supabase
+        .from("discord_crop_recipes")
+        .select("seed_item_code, harvest_item_code"),
+    ]);
 
-  const itemMetaMap = new Map((itemsData ?? []).map((i) => [i.code, i]));
   const seedCodeSet = new Set(
     (recipesData ?? []).map((r) => String(r.seed_item_code))
   );
@@ -145,7 +431,6 @@ async function loadRegularShopEntries(): Promise<{
   const entries: MergedShopEntry[] = [];
 
   for (const s of snapshot.items) {
-    // Lọc bỏ toàn bộ Túi Hạt Gacha khỏi shop thường (đã có nhánh !shop tui riêng)
     if (packCodeSet.has(s.code)) continue;
     if (!s.canBuy && !s.canSell) continue;
 
@@ -203,10 +488,10 @@ function applyShopFilter(
   }
 
   if (keyword.trim()) {
-    const q = normalizeText(keyword);
+    const q = removeAccents(keyword);
     list = list.filter(
       (e) =>
-        normalizeText(e.name).includes(q) || normalizeText(e.code).includes(q)
+        removeAccents(e.name).includes(q) || removeAccents(e.code).includes(q)
     );
   }
 
@@ -224,10 +509,11 @@ async function buyItemForUser(
 }> {
   const safeQty = Math.max(1, Math.min(999, Math.floor(qty)));
 
-  // Tìm giá từ snapshot trước; nếu là Túi Hạt đã lọc thì lấy từ discord_items
-  const snapshot = await getShopSnapshot();
+  const [snapshot, itemDef] = await Promise.all([
+    getShopSnapshot(),
+    getFullItemByCode(itemCode),
+  ]);
   const snapItem = snapshot.items.find((i) => i.code === itemCode);
-  const itemDef = await getItemByCode(itemCode);
 
   if (!itemDef) {
     return { ok: false, message: `Không tìm thấy vật phẩm \`${itemCode}\`.` };
@@ -267,25 +553,9 @@ async function buyItemForUser(
 
   if (baseKg > 0) {
     for (let i = 0; i < safeQty; i++) {
-      const { data: existingCrop } = await supabase
+      const { error: insertErr } = await supabase
         .from("discord_user_crops")
-        .select("id, quantity")
-        .eq("discord_id", discordId)
-        .eq("item_code", itemCode)
-        .eq("weight_kg", baseKg)
-        .eq("mutation", "")
-        .maybeSingle();
-
-      if (existingCrop) {
-        await supabase
-          .from("discord_user_crops")
-          .update({
-            quantity: Number(existingCrop.quantity) + 1,
-            updated_at: nowIso,
-          })
-          .eq("id", existingCrop.id);
-      } else {
-        await supabase.from("discord_user_crops").insert({
+        .insert({
           discord_id: discordId,
           item_code: itemCode,
           weight_kg: baseKg,
@@ -293,32 +563,24 @@ async function buyItemForUser(
           quantity: 1,
           updated_at: nowIso,
         });
+
+      if (insertErr) {
+        console.error("Lỗi thêm nông sản khi mua:", insertErr);
+        await updateUserPoints(discordId, curPoints);
+        return {
+          ok: false,
+          message: "Có lỗi khi thêm nông sản vào kho, đã hoàn lại điểm.",
+        };
       }
     }
   } else {
-    const { data: existingItem } = await supabase
-      .from("discord_user_items")
-      .select("quantity")
-      .eq("discord_id", discordId)
-      .eq("item_code", itemCode)
-      .maybeSingle();
-
-    if (existingItem) {
-      await supabase
-        .from("discord_user_items")
-        .update({
-          quantity: Number(existingItem.quantity) + safeQty,
-          updated_at: nowIso,
-        })
-        .eq("discord_id", discordId)
-        .eq("item_code", itemCode);
-    } else {
-      await supabase.from("discord_user_items").insert({
-        discord_id: discordId,
-        item_code: itemCode,
-        quantity: safeQty,
-        updated_at: nowIso,
-      });
+    const granted = await grantItemToUser(discordId, itemCode, safeQty);
+    if (!granted.ok) {
+      await updateUserPoints(discordId, curPoints);
+      return {
+        ok: false,
+        message: "Có lỗi khi thêm vật phẩm vào kho, đã hoàn lại điểm.",
+      };
     }
   }
 
@@ -337,7 +599,10 @@ async function buyItemForUser(
   };
 }
 
-async function handleBuyCommand(message: Message, rawBuyArgs: string): Promise<void> {
+async function handleBuyCommand(
+  message: Message,
+  rawBuyArgs: string
+): Promise<void> {
   if (!rawBuyArgs) {
     await message.reply(
       "Nhập tên hoặc mã vật phẩm cần mua! Ví dụ: `!shop buy hat_cai 5`."
@@ -354,7 +619,7 @@ async function handleBuyCommand(message: Message, rawBuyArgs: string): Promise<v
     qty = Math.max(1, Number.parseInt(trailingMatch[2], 10) || 1);
   }
 
-  const found = await findItemByCodeOrName(itemQuery);
+  const found = await findFullItemByCodeOrName(itemQuery);
   if (!found) {
     await message.reply(
       `Không tìm thấy vật phẩm nào khớp với \`${itemQuery}\`.`
@@ -380,18 +645,24 @@ async function handleSellCommand(
   const snapshot = await getShopSnapshot();
   const snapMap = new Map(snapshot.items.map((s) => [s.code, s]));
 
-  // Trường hợp 1: Bán trực tiếp 1 cây nông sản theo #ID 6 số (!shop sell #123456)
+  // Trường hợp 1: Bán trực tiếp 1 cây nông sản theo #ID (!shop sell #123456)
   const idMatch = rawSellArgs.match(/^#?(\d{6})$/);
   if (idMatch) {
     const displayId = idMatch[1];
-    const { data: cropRows } = await supabase
+    const { data: cropRows, error: cropErr } = await supabase
       .from("discord_user_crops")
       .select("*")
       .eq("discord_id", message.author.id)
-      .eq("display_id", displayId)
-      .gt("quantity", 0);
+      .or(`display_id.eq.${displayId},display_id.eq.#${displayId}`);
 
-    const crop = (cropRows ?? [])[0] as UserCropRow | undefined;
+    if (cropErr) {
+      console.error("Lỗi truy vấn discord_user_crops theo display_id:", cropErr);
+    }
+
+    const crop = ((cropRows ?? []) as UserCropRow[]).find(
+      (c) => Number(c.quantity ?? 1) > 0
+    );
+
     if (!crop) {
       await message.reply(
         `Không tìm thấy nông sản có mã \`#${displayId}\` trong kho của bạn.`
@@ -399,14 +670,14 @@ async function handleSellCommand(
       return;
     }
 
-    if (crop.is_locked || crop.in_showcase) {
+    if (crop.is_locked || crop.in_showcase || crop.is_showcased) {
       await message.reply(
         `🔒 Nông sản \`#${displayId}\` đang được trưng bày trong **Tủ Trưng Bày** nên không thể bán! Hãy gỡ khỏi tủ bằng \`!showcase go ${displayId}\` trước.`
       );
       return;
     }
 
-    const itemDef = await getItemByCode(crop.item_code);
+    const itemDef = await getFullItemByCode(crop.item_code);
     const snap = snapMap.get(crop.item_code);
     const canSell = snap
       ? Boolean(snap.canSell)
@@ -427,13 +698,14 @@ async function handleSellCommand(
       Math.round(baseSellPrice * (weightKg / baseKg))
     );
 
-    if (Number(crop.quantity) <= 1) {
+    const rowQty = Number(crop.quantity ?? 1);
+    if (rowQty <= 1) {
       await supabase.from("discord_user_crops").delete().eq("id", crop.id);
     } else {
       await supabase
         .from("discord_user_crops")
         .update({
-          quantity: Number(crop.quantity) - 1,
+          quantity: rowQty - 1,
           updated_at: new Date().toISOString(),
         })
         .eq("id", crop.id);
@@ -467,7 +739,7 @@ async function handleSellCommand(
     }
   }
 
-  const found = await findItemByCodeOrName(itemQuery);
+  const found = await findFullItemByCodeOrName(itemQuery);
   if (!found) {
     await message.reply(
       `Không tìm thấy vật phẩm nào khớp với \`${itemQuery}\`.`
@@ -494,22 +766,28 @@ async function handleSellCommand(
 
   // 2A. Bán nông sản theo cân nặng (discord_user_crops)
   if (baseKg > 0) {
-    const { data: cropRows } = await supabase
+    const { data: cropRows, error: cropErr } = await supabase
       .from("discord_user_crops")
       .select("*")
       .eq("discord_id", message.author.id)
       .eq("item_code", found.code)
-      .gt("quantity", 0)
       .order("weight_kg", { ascending: true });
 
-    const allCrops = (cropRows ?? []) as UserCropRow[];
+    if (cropErr) {
+      console.error("Lỗi đọc discord_user_crops khi sell:", cropErr);
+      await message.reply("Có lỗi khi đọc kho nông sản, thử lại sau nhé.");
+      return;
+    }
+
+    const allCrops = ((cropRows ?? []) as UserCropRow[]).filter(
+      (c) => Number(c.quantity ?? 1) > 0
+    );
     const unlockedCrops = allCrops.filter(
-      (c) => !c.is_locked && !c.in_showcase
+      (c) => !c.is_locked && !c.in_showcase && !c.is_showcased
     );
 
     if (unlockedCrops.length === 0) {
-      const lockedCount = allCrops.length;
-      if (lockedCount > 0) {
+      if (allCrops.length > 0) {
         await message.reply(
           `🔒 Toàn bộ ${formatItemName(found.name, found.rarity)} của bạn đều đang nằm trong **Tủ Trưng Bày** nên không thể bán!`
         );
@@ -522,7 +800,7 @@ async function handleSellCommand(
     }
 
     const totalAvailable = unlockedCrops.reduce(
-      (s, c) => s + Number(c.quantity),
+      (s, c) => s + Number(c.quantity ?? 1),
       0
     );
     const qtyToSell = sellAll
@@ -535,7 +813,7 @@ async function handleSellCommand(
 
     for (const crop of unlockedCrops) {
       if (remainingToSell <= 0) break;
-      const rowQty = Number(crop.quantity);
+      const rowQty = Number(crop.quantity ?? 1);
       const take = Math.min(rowQty, remainingToSell);
       const wKg = Number(crop.weight_kg ?? baseKg);
       const unitEarned = Math.max(1, Math.round(sellPrice * (wKg / baseKg)));
@@ -570,12 +848,18 @@ async function handleSellCommand(
   }
 
   // 2B. Bán vật phẩm xếp chồng (discord_user_items)
-  const { data: invRow } = await supabase
+  const { data: invRow, error: invErr } = await supabase
     .from("discord_user_items")
     .select("quantity")
     .eq("discord_id", message.author.id)
     .eq("item_code", found.code)
     .maybeSingle();
+
+  if (invErr) {
+    console.error("Lỗi đọc discord_user_items khi sell:", invErr);
+    await message.reply("Có lỗi khi đọc túi đồ, thử lại sau nhé.");
+    return;
+  }
 
   const ownedQty = Number(invRow?.quantity ?? 0);
   if (ownedQty <= 0) {
@@ -669,7 +953,9 @@ function buildShopRender(params: {
             : "";
 
       const kgTag = item.baseKg > 0 ? ` / ${item.baseKg}kg` : "";
-      const buyText = item.canBuy ? `Mua: **${item.buyPrice}**đ` : "Mua: *Đóng*";
+      const buyText = item.canBuy
+        ? `Mua: **${item.buyPrice}**đ`
+        : "Mua: *Đóng*";
       const sellText = item.canSell
         ? `Bán: **${item.sellPrice}**đ${kgTag}`
         : "Bán: *Đóng*";
@@ -688,7 +974,6 @@ function buildShopRender(params: {
     StringSelectMenuBuilder | ButtonBuilder
   >[] = [];
 
-  // Hàng 1: Menu bộ lọc danh mục & chuyển nhanh sang Shop Túi Hạt
   const filterMenu = new StringSelectMenuBuilder()
     .setCustomId(`shop_filter_${params.messageId}`)
     .setPlaceholder(`🔍 Bộ lọc: ${FILTER_LABELS[params.mode]}`)
@@ -740,7 +1025,6 @@ function buildShopRender(params: {
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(filterMenu)
   );
 
-  // Hàng 2: Menu mua nhanh x1 cho các item có thể mua ở trang hiện tại
   const buyableOnPage = pageItems.filter((i) => i.canBuy);
   if (buyableOnPage.length > 0) {
     const quickBuyMenu = new StringSelectMenuBuilder()
@@ -759,7 +1043,6 @@ function buildShopRender(params: {
     );
   }
 
-  // Hàng 3: Nút chuyển trang nếu có nhiều hơn 1 trang
   if (totalPages > 1) {
     components.push(
       new ActionRowBuilder<ButtonBuilder>().addComponents(
@@ -780,46 +1063,59 @@ function buildShopRender(params: {
   return { embed, components, safePage };
 }
 
+function rawSellArgsMatch(rawArgs: string): string | null {
+  const m = rawArgs.match(/^(sell|ban|bán)(?:\s+(.+))?$/i);
+  if (!m) return null;
+  return (m[2] ?? "").trim();
+}
+
 export async function execute(message: Message): Promise<void> {
   const rawArgs = message.content
     .trim()
     .replace(/^!(shop|cuahang|ch)\b/i, "")
     .trim();
 
-  // Nhánh 1: Gian hàng Túi Hạt Gacha riêng (!shop tui / !shop pack / !shop gacha)
   if (/^(tui|túi|tuihat|pack|packs|gacha)$/i.test(rawArgs)) {
     await handlePackShopCommand(message);
     return;
   }
 
-  // Nhánh 2: Mua vật phẩm (!shop buy <tên_hoặc_mã> [số_lượng])
   const buyMatch = rawArgs.match(/^(buy|mua)(?:\s+(.+))?$/i);
   if (buyMatch) {
     await handleBuyCommand(message, (buyMatch[2] ?? "").trim());
     return;
   }
 
-  // Nhánh 3: Bán vật phẩm (!shop sell <tên_hoặc_mã | #ID> [số_lượng | all])
   const sellMatch = rawSellArgsMatch(rawArgs);
-  if (sellMatch) {
+  if (sellMatch !== null) {
     await handleSellCommand(message, sellMatch);
     return;
   }
 
-  // Nhánh 4: Mở giao diện Shop kèm bộ lọc khởi tạo từ tham số lệnh (nếu có)
   let currentMode: ShopFilterMode = "all";
   let currentKeyword = "";
 
-  const normArg = normalizeText(rawArgs);
+  const normArg = removeAccents(rawArgs);
   if (normArg === "biendong" || normArg === "bien dong" || normArg === "hot") {
     currentMode = "fluctuating";
   } else if (normArg === "mua" || normArg === "buyable") {
     currentMode = "buyable";
   } else if (normArg === "ban" || normArg === "sellable") {
     currentMode = "sellable";
-  } else if (normArg === "hat" || normArg === "hatgiong" || normArg === "hat giong" || normArg === "seed" || normArg === "seeds") {
+  } else if (
+    normArg === "hat" ||
+    normArg === "hatgiong" ||
+    normArg === "hat giong" ||
+    normArg === "seed" ||
+    normArg === "seeds"
+  ) {
     currentMode = "seeds";
-  } else if (normArg === "nongsan" || normArg === "nong san" || normArg === "crop" || normArg === "crops") {
+  } else if (
+    normArg === "nongsan" ||
+    normArg === "nong san" ||
+    normArg === "crop" ||
+    normArg === "crops"
+  ) {
     currentMode = "crops";
   } else if (rawArgs.length > 0) {
     currentKeyword = rawArgs;
@@ -970,10 +1266,4 @@ export async function execute(message: Message): Promise<void> {
     if (reason === "switched_to_packs") return;
     await sentMsg.edit({ components: [] }).catch(() => {});
   });
-}
-
-function rawSellArgsMatch(rawArgs: string): string | null {
-  const m = rawArgs.match(/^(sell|ban|bán)(?:\s+(.+))?$/i);
-  if (!m) return null;
-  return (m[2] ?? "").trim();
 }
