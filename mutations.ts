@@ -117,7 +117,7 @@ export async function runWeatherTickNow(forceWeatherCode?: string) {
     return null;
   }
 
-  return data as {
+  const res = data as {
     ok: boolean;
     weather_changed?: boolean;
     weather_code?: string;
@@ -131,6 +131,14 @@ export async function runWeatherTickNow(forceWeatherCode?: string) {
     mutation_hits?: number;
     mutation_misses?: number;
   } | null;
+
+  if (res?.ok && (res.weather_changed || (res.mutation_hits ?? 0) > 0)) {
+    console.log(
+      `[Weather] ${res.weather_icon ?? ""} ${res.weather_name ?? res.weather_code} | changed=${Boolean(res.weather_changed)} | ticks=${res.ticks_processed ?? 0} | hits=${res.mutation_hits ?? 0}`
+    );
+  }
+
+  return res;
 }
 
 let weatherTimerStarted = false;
