@@ -21,18 +21,24 @@ type DiscordItemRow = {
 
 const RARITY_DOT_MAP: Record<string, string> = {
   "thường": "⚪",
+  "quý": "🟢",
   "hiếm": "🟢",
   "tinh anh": "🔵",
   "sử thi": "🟣",
+  "huyền thoại": "🟡",
   "truyền thuyết": "🟡",
+  "thần thoại": "🔴",
 };
 
 const RARITY_EMBED_COLOR_MAP: Record<string, number> = {
-  "thường": 0xe2e8f0,
+  "thường": 0xffffff,
+  "quý": 0x22c55e,
   "hiếm": 0x22c55e,
   "tinh anh": 0x3b82f6,
   "sử thi": 0xa855f7,
-  "truyền thuyết": 0xf59e0b,
+  "huyền thoại": 0xeab308,
+  "truyền thuyết": 0xeab308,
+  "thần thoại": 0xef4444,
 };
 
 export function formatItemName(name: string, rarity?: string | null): string {

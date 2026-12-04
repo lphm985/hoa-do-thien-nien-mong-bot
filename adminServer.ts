@@ -637,7 +637,7 @@ export function startAdminAndHealthServer(): void {
             .normalize("NFC")
             .trim()
             .replace(/\s+/g, " ");
-          const rarity = (form.get("rarity") ?? "Hiếm").trim();
+          const rarity = (form.get("rarity") ?? "Quý").trim();
           const buyPrice = Math.max(
             0,
             Number.parseInt(form.get("buy_price") ?? "1000", 10) || 0
@@ -1689,7 +1689,7 @@ export function startAdminAndHealthServer(): void {
           .map((p) => {
             const def = itemMap.get(p.pack_item_code);
             const name = def?.name ?? p.pack_item_code;
-            const rarity = def?.rarity ?? "Hiếm";
+            const rarity = def?.rarity ?? "Quý";
             const buyPrice = Number(def?.base_price ?? 0);
             const shopOn = def?.shop_buy_enabled !== false;
             const desc = def?.description ?? "";
@@ -2272,7 +2272,7 @@ export function startAdminAndHealthServer(): void {
           "  switchTab('gacha');",
           "  document.getElementById('pk-code').value = btn.dataset.code || '';",
           "  document.getElementById('pk-name').value = btn.dataset.name || '';",
-          "  document.getElementById('pk-rarity').value = btn.dataset.rarity || 'Hiếm';",
+          "  document.getElementById('pk-rarity').value = btn.dataset.rarity || 'Quý';",
           "  document.getElementById('pk-price').value = btn.dataset.price || '1000';",
           "  document.getElementById('pk-pity').value = btn.dataset.pity || '0';",
           "  document.getElementById('pk-sort').value = btn.dataset.sort || '0';",
@@ -2383,7 +2383,7 @@ export function startAdminAndHealthServer(): void {
           '        <div class="grid">',
           '          <div><label>Mã vật phẩm (code)</label><input type="text" id="f-code" name="code" required /></div>',
           '          <div><label>Tên hiển thị</label><input type="text" id="f-name" name="name" required /></div>',
-          '          <div><label>Độ hiếm</label><select id="f-rarity" name="rarity"><option value="Thường">Thường</option><option value="Hiếm">Hiếm</option><option value="Sử Thi">Sử Thi</option><option value="Truyền Thuyết">Truyền Thuyết</option></select></div>',
+          '          <div><label>Độ hiếm</label><select id="f-rarity" name="rarity"><option value="Thường">Thường (Trắng)</option><option value="Quý">Quý (Xanh lá)</option><option value="Tinh Anh">Tinh Anh (Xanh dương)</option><option value="Sử Thi">Sử Thi (Tím)</option><option value="Huyền Thoại">Huyền Thoại (Vàng)</option><option value="Thần Thoại">Thần Thoại (Đỏ)</option></select></div>',
           '          <div><label>Tỉ lệ rơi (%)</label><input type="number" id="f-pct" name="drop_percent" step="0.01" min="0" max="100" required /></div>',
           '          <div><label>Hệ số kg cơ bản (0 = thường)</label><input type="number" id="f-kg" name="base_kg" step="0.1" min="0" value="0" required /></div>',
           "        </div>",
@@ -2466,7 +2466,7 @@ export function startAdminAndHealthServer(): void {
           '        <div class="grid">',
           '          <div><label>Mã Túi Hạt (vd: tui_hat_thuong)</label><input type="text" id="pk-code" name="pack_item_code" required /></div>',
           '          <div><label>Tên hiển thị (vd: Túi Hạt Thường)</label><input type="text" id="pk-name" name="pack_name" required /></div>',
-          '          <div><label>Độ hiếm</label><select id="pk-rarity" name="rarity"><option value="Thường">Thường</option><option value="Hiếm" selected>Hiếm</option><option value="Sử Thi">Sử Thi</option><option value="Truyền Thuyết">Truyền Thuyết</option></select></div>',
+          '          <div><label>Độ hiếm</label><select id="pk-rarity" name="rarity"><option value="Thường">Thường (Trắng)</option><option value="Quý" selected>Quý (Xanh lá)</option><option value="Tinh Anh">Tinh Anh (Xanh dương)</option><option value="Sử Thi">Sử Thi (Tím)</option><option value="Huyền Thoại">Huyền Thoại (Vàng)</option><option value="Thần Thoại">Thần Thoại (Đỏ)</option></select></div>',
           '          <div><label>Giá bán trong !shop tui (điểm)</label><input type="number" id="pk-price" name="buy_price" min="0" value="1000" required /></div>',
           '          <div><label>Mốc bảo hiểm Pity (0 = tắt)</label><input type="number" id="pk-pity" name="pity_threshold" min="0" value="0" required /></div>',
           '          <div><label>Thứ tự hiển thị</label><input type="number" id="pk-sort" name="sort_order" value="0" required /></div>',

@@ -48,11 +48,13 @@ type CropRecipeInfo = {
 
 const RARITY_DOT_MAP: Record<string, string> = {
   "thường": "⚪",
+  "quý": "🟢",
   "hiếm": "🟢",
-  "quý": "🔵",
   "tinh anh": "🔵",
   "sử thi": "🟣",
+  "huyền thoại": "🟡",
   "truyền thuyết": "🟡",
+  "thần thoại": "🔴",
 };
 
 function getDot(rarity?: string | null): string {
