@@ -69,7 +69,8 @@ type MergedShopEntry = {
 };
 
 type UserCropRow = {
-  id?: string | number;
+  id?: string | number | null;
+  crop_id?: string | number | null;
   discord_id: string;
   item_code: string;
   weight_kg: number | null;
@@ -198,6 +199,156 @@ async function updateUserPoints(
     { onConflict: "discord_id" }
   );
   return !error;
+}
+
+// Hàm trừ nông sản trong discord_user_crops và xác nhận dòng thực sự bị xóa/giảm
+async function deductCropFromBag(
+  discordId: string,
+  crop: UserCropRow,
+  takeQty: number
+): Promise<{ ok: boolean; errorMsg?: string }> {
+  const rowQty = Number(crop.quantity ?? 1);
+  const newQty = rowQty - takeQty;
+
+  const matchCropRow = <
+    T extends {
+      eq: (col: string, val: unknown) => T;
+      is: (col: string, val: null) => T;
+    },
+  >(
+    query: T
+  ): T => {
+    if (crop.id !== undefined && crop.id !== null) {
+      return query.eq("id", crop.id);
+    }
+    if (crop.crop_id !== undefined && crop.crop_id !== null) {
+      return query.eq("crop_id", crop.crop_id);
+    }
+
+    let q = query
+      .eq("discord_id", discordId)
+      .eq("item_code", crop.item_code);
+
+    if (
+      crop.display_id !== undefined &&
+      crop.display_id !== null &&
+      String(crop.display_id).trim() !== ""
+    ) {
+      return q.eq("display_id", crop.display_id);
+    }
+
+    if (crop.weight_kg !== undefined && crop.weight_kg !== null) {
+      q = q.eq("weight_kg", crop.weight_kg);
+    }
+    if (crop.mutation === null) {
+      q = q.is("mutation", null);
+    } else if (crop.mutation !== undefined) {
+      q = q.eq("mutation", crop.mutation);
+    }
+    return q;
+  };
+
+  if (newQty <= 0) {
+    const delQuery = supabase.from("discord_user_crops").delete();
+    const { data, error } = await matchCropRow(delQuery).select("*");
+
+    if (error) {
+      console.error("Lỗi xóa discord_user_crops:", error);
+      return { ok: false, errorMsg: error.message };
+    }
+    if (!data || data.length === 0) {
+      return {
+        ok: false,
+        errorMsg:
+          "Supabase trả về 0 dòng bị xóa trên bảng `discord_user_crops` (kiểm tra Policy RLS DELETE).",
+      };
+    }
+    return { ok: true };
+  }
+
+  const updQuery = supabase
+    .from("discord_user_crops")
+    .update({ quantity: newQty });
+  const { data, error } = await matchCropRow(updQuery).select("*");
+
+  if (error) {
+    console.error("Lỗi cập nhật discord_user_crops:", error);
+    return { ok: false, errorMsg: error.message };
+  }
+  if (!data || data.length === 0) {
+    return {
+      ok: false,
+      errorMsg:
+        "Supabase trả về 0 dòng được cập nhật trên bảng `discord_user_crops` (kiểm tra Policy RLS UPDATE).",
+    };
+  }
+  return { ok: true };
+}
+
+// Hàm trừ vật phẩm xếp chồng trong discord_user_items và xác nhận đã trừ thành công
+async function deductStackItemFromBag(
+  discordId: string,
+  itemCode: string,
+  qtyToSell: number,
+  ownedQty: number
+): Promise<{ ok: boolean; errorMsg?: string }> {
+  const remaining = ownedQty - qtyToSell;
+
+  if (remaining <= 0) {
+    const { data, error } = await supabase
+      .from("discord_user_items")
+      .delete()
+      .eq("discord_id", discordId)
+      .eq("item_code", itemCode)
+      .select("*");
+
+    if (!error && data && data.length > 0) {
+      return { ok: true };
+    }
+
+    const rpcRes = await grantItemToUser(discordId, itemCode, -qtyToSell);
+    if (
+      rpcRes.ok &&
+      (rpcRes.newQuantity === undefined || rpcRes.newQuantity < ownedQty)
+    ) {
+      return { ok: true };
+    }
+
+    console.error("Lỗi xóa discord_user_items:", error);
+    return {
+      ok: false,
+      errorMsg:
+        error?.message ??
+        "Supabase trả về 0 dòng bị xóa trên bảng `discord_user_items` (kiểm tra Policy RLS DELETE).",
+    };
+  }
+
+  const { data, error } = await supabase
+    .from("discord_user_items")
+    .update({ quantity: remaining })
+    .eq("discord_id", discordId)
+    .eq("item_code", itemCode)
+    .select("*");
+
+  if (!error && data && data.length > 0) {
+    return { ok: true };
+  }
+
+  const rpcRes = await grantItemToUser(discordId, itemCode, -qtyToSell);
+  if (
+    rpcRes.ok &&
+    (rpcRes.newQuantity === undefined || rpcRes.newQuantity < ownedQty)
+  ) {
+    return { ok: true };
+  }
+
+  console.error("Lỗi cập nhật discord_user_items:", error);
+  return {
+    ok: false,
+    errorMsg:
+      error?.message ??
+      "Supabase trả về 0 dòng được cập nhật trên bảng `discord_user_items` (kiểm tra Policy RLS UPDATE).",
+  };
 }
 
 async function handlePackShopCommand(message: Message): Promise<void> {
@@ -554,7 +705,6 @@ async function buyItemForUser(
   }
 
   const baseKg = Number(itemDef.base_kg ?? 0);
-  const nowIso = new Date().toISOString();
 
   if (baseKg > 0) {
     for (let i = 0; i < safeQty; i++) {
@@ -566,7 +716,6 @@ async function buyItemForUser(
           weight_kg: baseKg,
           mutation: "",
           quantity: 1,
-          updated_at: nowIso,
         });
 
       if (insertErr) {
@@ -677,6 +826,7 @@ async function handleSellCommand(
     let totalEarned = 0;
     let totalSoldCount = 0;
     let totalKgSold = 0;
+    let lastError: string | undefined;
 
     for (const crop of unlockedCrops) {
       const def = itemMap.get(crop.item_code);
@@ -697,19 +847,25 @@ async function handleSellCommand(
       const qty = Number(crop.quantity ?? 1);
       const unitEarned = Math.max(1, Math.round(baseSellPrice * (wKg / baseKg)));
 
+      const ded = await deductCropFromBag(message.author.id, crop, qty);
+      if (!ded.ok) {
+        lastError = ded.errorMsg;
+        continue;
+      }
+
       totalEarned += unitEarned * qty;
       totalSoldCount += qty;
       totalKgSold += wKg * qty;
-
-      if (crop.id !== undefined && crop.id !== null) {
-        await supabase.from("discord_user_crops").delete().eq("id", crop.id);
-      }
     }
 
     if (totalSoldCount === 0) {
-      await message.reply(
-        "Bạn không có nông sản nào mở khóa và có thể bán trong kho (các cây đang trưng bày trong Tủ sẽ được giữ lại)."
-      );
+      if (lastError) {
+        await message.reply(`⚠️ Không thể trừ nông sản trong túi: ${lastError}`);
+      } else {
+        await message.reply(
+          "Bạn không có nông sản nào mở khóa và có thể bán trong kho (các cây đang trưng bày trong Tủ sẽ được giữ lại)."
+        );
+      }
       return;
     }
 
@@ -776,24 +932,19 @@ async function handleSellCommand(
       return;
     }
 
+    const ded = await deductCropFromBag(message.author.id, crop, 1);
+    if (!ded.ok) {
+      await message.reply(
+        `⚠️ Không thể trừ nông sản \`#${displayId}\` khỏi túi: ${ded.errorMsg}`
+      );
+      return;
+    }
+
     const weightKg = Number(crop.weight_kg ?? baseKg);
     const earned = Math.max(
       1,
       Math.round(baseSellPrice * (weightKg / baseKg))
     );
-
-    const rowQty = Number(crop.quantity ?? 1);
-    if (rowQty <= 1) {
-      await supabase.from("discord_user_crops").delete().eq("id", crop.id);
-    } else {
-      await supabase
-        .from("discord_user_crops")
-        .update({
-          quantity: rowQty - 1,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", crop.id);
-    }
 
     const curPoints = await getUserPoints(message.author.id);
     const newPoints = curPoints + earned;
@@ -894,6 +1045,8 @@ async function handleSellCommand(
     let remainingToSell = qtyToSell;
     let totalEarned = 0;
     let totalKgSold = 0;
+    let actualSoldCount = 0;
+    let lastError: string | undefined;
 
     for (const crop of unlockedCrops) {
       if (remainingToSell <= 0) break;
@@ -902,21 +1055,23 @@ async function handleSellCommand(
       const wKg = Number(crop.weight_kg ?? baseKg);
       const unitEarned = Math.max(1, Math.round(sellPrice * (wKg / baseKg)));
 
+      const ded = await deductCropFromBag(message.author.id, crop, take);
+      if (!ded.ok) {
+        lastError = ded.errorMsg;
+        break;
+      }
+
       totalEarned += unitEarned * take;
       totalKgSold += wKg * take;
+      actualSoldCount += take;
       remainingToSell -= take;
+    }
 
-      if (rowQty - take <= 0) {
-        await supabase.from("discord_user_crops").delete().eq("id", crop.id);
-      } else {
-        await supabase
-          .from("discord_user_crops")
-          .update({
-            quantity: rowQty - take,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", crop.id);
-      }
+    if (actualSoldCount === 0) {
+      await message.reply(
+        `⚠️ Không thể trừ nông sản khỏi túi: ${lastError ?? "Lỗi không xác định."}`
+      );
+      return;
     }
 
     const curPoints = await getUserPoints(message.author.id);
@@ -925,7 +1080,7 @@ async function handleSellCommand(
 
     const roundedKg = Math.round(totalKgSold * 10) / 10;
     await message.reply(
-      `💰 Đã bán \`x${qtyToSell}\` ${formatItemName(found.name, found.rarity)} (tổng \`${roundedKg}kg\`) ` +
+      `💰 Đã bán \`x${actualSoldCount}\` ${formatItemName(found.name, found.rarity)} (tổng \`${roundedKg}kg\`) ` +
         `nhận **+${totalEarned}** điểm (tổng điểm: **${newPoints}**).`
     );
     return;
@@ -954,25 +1109,22 @@ async function handleSellCommand(
   }
 
   const qtyToSell = sellAll ? ownedQty : Math.min(targetQty, ownedQty);
+  const ded = await deductStackItemFromBag(
+    message.author.id,
+    found.code,
+    qtyToSell,
+    ownedQty
+  );
+
+  if (!ded.ok) {
+    await message.reply(
+      `⚠️ Không thể trừ vật phẩm trong túi: ${ded.errorMsg}`
+    );
+    return;
+  }
+
   const totalEarned = sellPrice * qtyToSell;
   const remaining = ownedQty - qtyToSell;
-
-  if (remaining <= 0) {
-    await supabase
-      .from("discord_user_items")
-      .delete()
-      .eq("discord_id", message.author.id)
-      .eq("item_code", found.code);
-  } else {
-    await supabase
-      .from("discord_user_items")
-      .update({
-        quantity: remaining,
-        updated_at: new Date().toISOString(),
-      })
-      .eq("discord_id", message.author.id)
-      .eq("item_code", found.code);
-  }
 
   const curPoints = await getUserPoints(message.author.id);
   const newPoints = curPoints + totalEarned;
