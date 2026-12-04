@@ -9,6 +9,11 @@ import {
 } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import { formatItemName, grantItemToUser } from "../items.js";
+import {
+  calcMutationPriceMultiplier,
+  extractMutationCodes,
+  getMutationMap,
+} from "../mutations.js";
 import { getShopSnapshot } from "../shopPricing.js";
 import { supabase } from "../supabase.js";
 
@@ -75,6 +80,7 @@ type UserCropRow = {
   item_code: string;
   weight_kg: number | string | null;
   mutation?: string | null;
+  mutations?: string[] | null;
   quantity?: number | null;
   display_id?: string | null;
   is_locked?: boolean | null;
@@ -793,6 +799,7 @@ async function handleSellCommand(
     fetchAllItemsMap(),
   ]);
   const snapMap = new Map(snapshot.items.map((s) => [s.code, s]));
+  const mutMap = await getMutationMap();
 
   // Trường hợp 1: Bán toàn bộ nông sản trong kho (!shop sell all)
   if (/^(all|tatca|het)$/i.test(rawSellArgs.trim())) {
@@ -837,7 +844,14 @@ async function handleSellCommand(
       const baseKg = Math.max(0.1, Number(def.base_kg ?? 1));
       const wKg = Number(crop.weight_kg ?? baseKg);
       const qty = Number(crop.quantity ?? 1);
-      const unitEarned = Math.max(1, Math.round(baseSellPrice * (wKg / baseKg)));
+      const mutMult = calcMutationPriceMultiplier(
+        extractMutationCodes(crop),
+        mutMap
+      );
+      const unitEarned = Math.max(
+        1,
+        Math.round(baseSellPrice * (wKg / baseKg) * mutMult)
+      );
 
       const ded = await deductCropFromBag(message.author.id, crop, qty);
       if (!ded.ok) {
@@ -933,9 +947,13 @@ async function handleSellCommand(
     }
 
     const weightKg = Number(crop.weight_kg ?? baseKg);
+    const mutMult = calcMutationPriceMultiplier(
+      extractMutationCodes(crop),
+      mutMap
+    );
     const earned = Math.max(
       1,
-      Math.round(baseSellPrice * (weightKg / baseKg))
+      Math.round(baseSellPrice * (weightKg / baseKg) * mutMult)
     );
 
     const curPoints = await getUserPoints(message.author.id);
@@ -1045,7 +1063,14 @@ async function handleSellCommand(
       const rowQty = Number(crop.quantity ?? 1);
       const take = Math.min(rowQty, remainingToSell);
       const wKg = Number(crop.weight_kg ?? baseKg);
-      const unitEarned = Math.max(1, Math.round(sellPrice * (wKg / baseKg)));
+      const mutMult = calcMutationPriceMultiplier(
+        extractMutationCodes(crop),
+        mutMap
+      );
+      const unitEarned = Math.max(
+        1,
+        Math.round(sellPrice * (wKg / baseKg) * mutMult)
+      );
 
       const ded = await deductCropFromBag(message.author.id, crop, take);
       if (!ded.ok) {

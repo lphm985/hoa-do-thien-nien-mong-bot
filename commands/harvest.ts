@@ -1,6 +1,11 @@
 import type { Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
 import { formatItemName, getItemByCode } from "../items.js";
+import {
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -68,6 +73,29 @@ export async function execute(message: Message): Promise<void> {
     }
   }
 
+  // Đọc trước mutations trên các ô ruộng trước khi RPC thu hoạch làm trống ô
+  let prePlotsQuery = supabase
+    .from("discord_farm_plots")
+    .select("plot_index, mutations")
+    .eq("discord_id", message.author.id)
+    .not("seed_item_code", "is", null);
+
+  if (plotIndices && plotIndices.length > 0) {
+    prePlotsQuery = prePlotsQuery.in("plot_index", plotIndices);
+  }
+
+  const { data: prePlotsData } = await prePlotsQuery;
+  const plotMutationsMap = new Map<number, string[]>();
+  for (const row of (prePlotsData ?? []) as Array<{
+    plot_index: number;
+    mutations?: string[] | null;
+  }>) {
+    const muts = extractMutationCodes({ mutations: row.mutations });
+    if (muts.length > 0) {
+      plotMutationsMap.set(Number(row.plot_index), muts);
+    }
+  }
+
   const { data, error } = await supabase.rpc("harvest_farm_plots", {
     p_discord_id: message.author.id,
     p_plot_indices: plotIndices,
@@ -91,10 +119,53 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  // Lưu mutations từ ô ruộng sang dòng nông sản trong discord_user_crops và làm trống mutations trên ô ruộng
+  const cropMutationsByIndex = new Map<number, string[]>();
+  if (harvestedPlots.length === cropHarvests.length) {
+    for (let i = 0; i < cropHarvests.length; i++) {
+      const plotIdx = harvestedPlots[i];
+      const crop = cropHarvests[i];
+      const muts = plotMutationsMap.get(plotIdx) ?? [];
+      if (muts.length === 0) continue;
+
+      cropMutationsByIndex.set(i, muts);
+
+      let updateQuery = supabase
+        .from("discord_user_crops")
+        .update({ mutations: muts })
+        .eq("discord_id", message.author.id);
+
+      if (crop.display_id) {
+        updateQuery = updateQuery.eq("display_id", crop.display_id);
+      } else {
+        updateQuery = updateQuery
+          .eq("item_code", crop.item_code)
+          .eq("weight_kg", crop.weight_kg);
+      }
+
+      const { error: mutSaveErr } = await updateQuery;
+      if (mutSaveErr) {
+        console.error("Lỗi lưu mutations sang discord_user_crops:", mutSaveErr);
+      }
+    }
+  }
+
+  const { error: clearPlotMutErr } = await supabase
+    .from("discord_farm_plots")
+    .update({ mutations: [] })
+    .eq("discord_id", message.author.id)
+    .in("plot_index", harvestedPlots);
+
+  if (clearPlotMutErr) {
+    console.error("Lỗi làm trống mutations trên ô ruộng:", clearPlotMutErr);
+  }
+
+  const mutMap = await getMutationMap();
   const rewardLines: string[] = [];
   const weightedCodes = new Set(cropHarvests.map((c) => c.item_code));
 
-  for (const crop of cropHarvests) {
+  for (let i = 0; i < cropHarvests.length; i++) {
+    const crop = cropHarvests[i];
     const itemDef = await getItemByCode(crop.item_code);
     const formatted = formatItemName(
       itemDef?.name ?? crop.item_code,
@@ -104,8 +175,10 @@ export async function execute(message: Message): Promise<void> {
       crop.base_kg > 0 ? (crop.weight_kg / crop.base_kg).toFixed(2) : "1.00";
     const bigTag = Number(ratio) >= 1.5 ? " 🔥" : "";
     const idTag = crop.display_id ? ` • \`#${crop.display_id}\`` : "";
+    const muts = cropMutationsByIndex.get(i) ?? [];
+    const mutTag = muts.length > 0 ? ` • ${formatMutationBadges(muts, mutMap)}` : "";
     rewardLines.push(
-      `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}${idTag}`
+      `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}${mutTag}${idTag}`
     );
   }
 

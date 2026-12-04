@@ -8,6 +8,12 @@ import {
   getRarityEmbedColor,
 } from "../items.js";
 import { getShopSnapshot } from "../shopPricing.js";
+import {
+  calcMutationPriceMultiplier,
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -27,7 +33,8 @@ type UserItemRow = {
 type UserCropRow = {
   item_code: string;
   weight_kg: number;
-  mutation: string;
+  mutation?: string | null;
+  mutations?: string[] | null;
   quantity: number;
   display_id?: string | null;
 };
@@ -101,7 +108,7 @@ export async function execute(message: Message): Promise<void> {
         .maybeSingle(),
       supabase
         .from("discord_user_crops")
-        .select("item_code, weight_kg, mutation, quantity, display_id")
+        .select("item_code, weight_kg, mutation, mutations, quantity, display_id")
         .eq("discord_id", ownerUser.id)
         .eq("item_code", itemDef.code)
         .gt("quantity", 0)
@@ -171,12 +178,17 @@ export async function execute(message: Message): Promise<void> {
           inline: false,
         });
       } else {
+        const mutMap = await getMutationMap();
         const listLines = cropRows.map((c) => {
           const w = Number(c.weight_kg);
-          const price = calcWeightedPrice(baseSellPrice, w, itemDef.baseKg);
+          const mutCodes = extractMutationCodes(c);
+          const mutMult = calcMutationPriceMultiplier(mutCodes, mutMap);
+          const baseWeighted = calcWeightedPrice(baseSellPrice, w, itemDef.baseKg);
+          const price = baseWeighted > 0 ? Math.max(1, Math.round(baseWeighted * mutMult)) : 0;
           const priceStr =
             shopInfo?.canSell && price > 0 ? ` • **${price}**đ` : "";
-          const mutStr = c.mutation ? ` [${c.mutation}]` : "";
+          const mutStr =
+            mutCodes.length > 0 ? ` • ${formatMutationBadges(mutCodes, mutMap)}` : "";
           const idStr = c.display_id ? ` • ID: \`#${c.display_id}\`` : "";
           return `• \`${w}kg\`${mutStr} **(x${c.quantity})**${priceStr}${idStr}`;
         });
@@ -225,7 +237,7 @@ export async function execute(message: Message): Promise<void> {
         .gt("quantity", 0),
       supabase
         .from("discord_user_crops")
-        .select("item_code, weight_kg, mutation, quantity, display_id")
+        .select("item_code, weight_kg, mutation, mutations, quantity, display_id")
         .eq("discord_id", targetUser.id)
         .gt("quantity", 0),
     ]);
@@ -241,7 +253,14 @@ export async function execute(message: Message): Promise<void> {
 
   const groupedCrops = new Map<
     string,
-    { totalQty: number; totalKg: number; maxKg: number; variantCount: number; singleId?: string | null }
+    {
+      totalQty: number;
+      totalKg: number;
+      maxKg: number;
+      variantCount: number;
+      singleId?: string | null;
+      mutations: Set<string>;
+    }
   >();
 
   for (const r of cropRows) {
@@ -253,12 +272,16 @@ export async function execute(message: Message): Promise<void> {
       maxKg: 0,
       variantCount: 0,
       singleId: r.display_id,
+      mutations: new Set<string>(),
     };
     cur.totalQty += qty;
     cur.totalKg = Math.round((cur.totalKg + w * qty) * 10) / 10;
     if (w > cur.maxKg) cur.maxKg = w;
     cur.variantCount += 1;
     if (cur.variantCount > 1) cur.singleId = null;
+    for (const m of extractMutationCodes(r)) {
+      cur.mutations.add(m);
+    }
     groupedCrops.set(r.item_code, cur);
   }
 
@@ -290,6 +313,7 @@ export async function execute(message: Message): Promise<void> {
       "Kho đồ hiện đang trống. Hãy thử `!pray` để cầu cơ duyên nhận vật phẩm!"
     );
   } else {
+    const mutMap = await getMutationMap();
     const lines = await Promise.all(
       allCodes.map(async (code) => {
         const def = await getItemByCode(code);
@@ -299,7 +323,11 @@ export async function execute(message: Message): Promise<void> {
 
         if (cropGroup) {
           const singleTag = cropGroup.singleId ? ` \`#${cropGroup.singleId}\`` : "";
-          return `${dot} \`x${cropGroup.totalQty}\` **${name}** — **${cropGroup.totalKg}kg** *(Max: ${cropGroup.maxKg}kg)*${singleTag}`;
+          const mutTag =
+            cropGroup.mutations.size > 0
+              ? ` • ${formatMutationBadges(Array.from(cropGroup.mutations), mutMap)}`
+              : "";
+          return `${dot} \`x${cropGroup.totalQty}\` **${name}** — **${cropGroup.totalKg}kg** *(Max: ${cropGroup.maxKg}kg)*${mutTag}${singleTag}`;
         }
         const norm = normalMap.get(code);
         const qty = norm?.quantity ?? 0;

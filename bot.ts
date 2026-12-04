@@ -2,6 +2,7 @@ import "dotenv/config";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { getAllCommands } from "./commandLoader.js";
 import { startAdminAndHealthServer } from "./adminServer.js";
+import { startWeatherLoop } from "./mutations.js";
 
 const PREFIX = "!";
 
@@ -15,6 +16,7 @@ const client = new Client({
 
 client.once(Events.ClientReady, async (readyClient) => {
   const cmds = await getAllCommands(true);
+  startWeatherLoop();
   console.log(
     `Bot đã online: ${readyClient.user.tag} | Đã nạp tự động ${cmds.length} lệnh: ${cmds
       .map((c) => `!${c.meta.name}`)

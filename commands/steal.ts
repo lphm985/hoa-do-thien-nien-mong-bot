@@ -1,5 +1,10 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
+import {
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -82,6 +87,24 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  // Đọc trước mutations trên các ô ruộng của nạn nhân trước khi RPC steal_user_plots xử lý
+  const { data: preVictimPlots } = await supabase
+    .from("discord_farm_plots")
+    .select("plot_index, mutations")
+    .eq("discord_id", targetUser.id)
+    .in("plot_index", slots);
+
+  const victimPlotMutations = new Map<number, string[]>();
+  for (const row of (preVictimPlots ?? []) as Array<{
+    plot_index: number;
+    mutations?: string[] | null;
+  }>) {
+    const muts = extractMutationCodes({ mutations: row.mutations });
+    if (muts.length > 0) {
+      victimPlotMutations.set(Number(row.plot_index), muts);
+    }
+  }
+
   const { data, error } = await supabase.rpc("steal_user_plots", {
     p_thief_id: message.author.id,
     p_victim_id: targetUser.id,
@@ -110,6 +133,8 @@ export async function execute(message: Message): Promise<void> {
       weight_kg?: number | string | null;
       base_kg?: number | string | null;
       display_id?: string | null;
+      mutations?: string[] | null;
+      mutation?: string | null;
     }>;
   } | null;
 
@@ -153,18 +178,59 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  const mutMap = await getMutationMap();
   const lootLines: string[] = [];
+  const stolenSlots: number[] = [];
+
   for (const it of res.items ?? []) {
+    stolenSlots.push(it.slot);
+    const muts = extractMutationCodes({
+      mutations: it.mutations ?? victimPlotMutations.get(it.slot),
+      mutation: it.mutation,
+    });
+
+    if (muts.length > 0 && Number(it.weight_kg ?? 0) > 0) {
+      let updCrop = supabase
+        .from("discord_user_crops")
+        .update({ mutations: muts })
+        .eq("discord_id", message.author.id);
+
+      if (it.display_id) {
+        updCrop = updCrop.eq("display_id", it.display_id);
+      } else {
+        updCrop = updCrop
+          .eq("item_code", it.item_code)
+          .eq("weight_kg", Number(it.weight_kg));
+      }
+
+      const { error: mutErr } = await updCrop;
+      if (mutErr) {
+        console.error("Lỗi chuyển mutations sang discord_user_crops khi trộm:", mutErr);
+      }
+    }
+
     const weightNum = Number(it.weight_kg ?? 0);
     const kgText =
       weightNum > 0 ? ` — \`${weightNum.toFixed(1)}kg\`` : "";
+    const mutText =
+      muts.length > 0 ? ` • ${formatMutationBadges(muts, mutMap)}` : "";
     const idText = it.display_id ? ` (\`#${it.display_id}\`)` : "";
     const qtyText =
       weightNum <= 0 && Number(it.quantity ?? 1) > 1
         ? ` ×**${it.quantity}**`
         : "";
 
-    lootLines.push(`• Ô #${it.slot}: **${it.item_name}**${kgText}${idText}${qtyText}`);
+    lootLines.push(
+      `• Ô #${it.slot}: **${it.item_name}**${kgText}${mutText}${idText}${qtyText}`
+    );
+  }
+
+  if (stolenSlots.length > 0) {
+    await supabase
+      .from("discord_farm_plots")
+      .update({ mutations: [] })
+      .eq("discord_id", targetUser.id)
+      .in("plot_index", stolenSlots);
   }
 
   const successEmbed = new EmbedBuilder()

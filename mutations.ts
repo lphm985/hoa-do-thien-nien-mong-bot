@@ -27,7 +27,7 @@ const CACHE_TTL_MS = 30_000;
 
 export async function getMutationMap(
   forceRefresh = false
-): Promise> {
+): Promise<Map<string, MutationDef>> {
   const now = Date.now();
   if (!forceRefresh && mutationCache.size > 0 && now - mutationCacheAt < CACHE_TTL_MS) {
     return mutationCache;

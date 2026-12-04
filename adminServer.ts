@@ -2,6 +2,7 @@ import http from "node:http";
 import { URLSearchParams } from "node:url";
 import { supabase } from "./supabase.js";
 import { getActiveItems } from "./items.js";
+import { getMutationMap, runWeatherTickNow } from "./mutations.js";
 import { getShopSnapshot } from "./shopPricing.js";
 
 function escapeHtml(text: string): string {
@@ -940,6 +941,303 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
+      // 9B. Lưu cấu hình từng Thời tiết (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-weather"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const code = (form.get("code") ?? "").trim().toLowerCase();
+          const name = (form.get("name") ?? "").trim();
+          const icon = (form.get("icon") ?? "🌤️").trim() || "🌤️";
+          const description = (form.get("description") ?? "").trim();
+          const durationSeconds = Math.max(
+            10,
+            Number.parseInt(form.get("duration_seconds") ?? "300", 10) || 300
+          );
+          const tickIntervalSeconds = Math.max(
+            5,
+            Number.parseInt(form.get("tick_interval_seconds") ?? "30", 10) || 30
+          );
+          const userTriggerChance = Math.min(
+            1,
+            Math.max(
+              0,
+              Number.parseFloat(form.get("user_trigger_chance") ?? "0") || 0
+            )
+          );
+          const randomPlotCount = Math.max(
+            0,
+            Number.parseInt(form.get("random_plot_count") ?? "1", 10) || 0
+          );
+          const weight = Math.max(
+            0,
+            Number.parseInt(form.get("weight") ?? "10", 10) || 0
+          );
+
+          if (!code || !name) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Mã và Tên thời tiết không được để trống.");
+            return;
+          }
+
+          const { error } = await supabase.from("discord_weathers").upsert(
+            {
+              code,
+              name,
+              icon,
+              description,
+              duration_seconds: durationSeconds,
+              tick_interval_seconds: tickIntervalSeconds,
+              user_trigger_chance: userTriggerChance,
+              random_plot_count: randomPlotCount,
+              weight,
+            },
+            { onConflict: "code" }
+          );
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu thời tiết: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu thời tiết:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu thời tiết.");
+        }
+        return;
+      }
+
+      // 9C. Ép đổi thời tiết ngay (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/force-weather"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const weatherCode = (form.get("weather_code") ?? "").trim();
+          if (!weatherCode) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Vui lòng chọn thời tiết muốn ép đổi.");
+            return;
+          }
+
+          const tickRes = await runWeatherTickNow(weatherCode);
+          if (!tickRes || !tickRes.ok) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Không thể ép đổi thời tiết (kiểm tra RPC process_weather_tick hoặc mã thời tiết).</h3>"
+            );
+            return;
+          }
+
+          const msg = `Đã ép đổi thời tiết sang ${tickRes.weather_icon ?? ""} ${tickRes.weather_name ?? weatherCode}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi ép đổi thời tiết:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi ép đổi thời tiết.");
+        }
+        return;
+      }
+
+      // 9D. Lưu cấu hình Đột biến (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-mutation"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const code = (form.get("code") ?? "").trim().toLowerCase();
+          const name = (form.get("name") ?? "").trim();
+          const icon = (form.get("icon") ?? "✨").trim() || "✨";
+          const description = (form.get("description") ?? "").trim();
+          const priceBonusMult = Math.max(
+            0,
+            Number.parseFloat(form.get("price_bonus_mult") ?? "0") || 0
+          );
+          const maxPerCrop = Math.max(
+            1,
+            Number.parseInt(form.get("max_per_crop") ?? "1", 10) || 1
+          );
+
+          if (!code || !name) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Mã và Tên đột biến không được để trống.");
+            return;
+          }
+
+          const { error } = await supabase.from("discord_mutations").upsert(
+            {
+              code,
+              name,
+              icon,
+              description,
+              price_bonus_mult: priceBonusMult,
+              max_per_crop: maxPerCrop,
+            },
+            { onConflict: "code" }
+          );
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu đột biến: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          await getMutationMap(true);
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu đột biến:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu đột biến.");
+        }
+        return;
+      }
+
+      // 9E. Lưu bảng ghép Thời tiết - Đột biến (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-weather-mutation"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const weatherCode = (form.get("weather_code") ?? "").trim();
+          const mutationCode = (form.get("mutation_code") ?? "").trim();
+          const weight = Math.max(
+            0,
+            Number.parseInt(form.get("weight") ?? "10", 10) || 0
+          );
+          const isActive = form.get("is_active") === "1";
+
+          if (!weatherCode || !mutationCode) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Vui lòng chọn đầy đủ Thời tiết và Đột biến.");
+            return;
+          }
+
+          const { data: existing } = await supabase
+            .from("discord_weather_mutations")
+            .select("weather_code, mutation_code")
+            .eq("weather_code", weatherCode)
+            .eq("mutation_code", mutationCode)
+            .maybeSingle();
+
+          const { error } = existing
+            ? await supabase
+                .from("discord_weather_mutations")
+                .update({ weight, is_active: isActive })
+                .eq("weather_code", weatherCode)
+                .eq("mutation_code", mutationCode)
+            : await supabase.from("discord_weather_mutations").insert({
+                weather_code: weatherCode,
+                mutation_code: mutationCode,
+                weight,
+                is_active: isActive,
+              });
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu bảng thời tiết - đột biến: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu weather_mutations:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu bảng thời tiết - đột biến.");
+        }
+        return;
+      }
+
+      // 9F. Xóa dòng khỏi bảng discord_weather_mutations (Tab 6)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/delete-weather-mutation"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const weatherCode = (form.get("weather_code") ?? "").trim();
+          const mutationCode = (form.get("mutation_code") ?? "").trim();
+          if (weatherCode && mutationCode) {
+            await supabase
+              .from("discord_weather_mutations")
+              .delete()
+              .eq("weather_code", weatherCode)
+              .eq("mutation_code", mutationCode);
+          }
+
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=weather&saved=1`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi xóa weather_mutations:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi xóa dòng thời tiết - đột biến.");
+        }
+        return;
+      }
+
       // 10. Giao diện trang quản trị /admin
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
@@ -955,7 +1253,9 @@ export function startAdminAndHealthServer(): void {
                 ? "import"
                 : tabParam === "gacha"
                   ? "gacha"
-                  : "items";
+                  : tabParam === "weather"
+                    ? "weather"
+                    : "items";
 
         if (!checkPassword(pw)) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -970,6 +1270,10 @@ export function startAdminAndHealthServer(): void {
           { data: gachaPacksData },
           { data: gachaPackItemsData },
           { data: sinkCfgData },
+          { data: weatherStateData },
+          { data: weathersData },
+          { data: mutationsData },
+          { data: weatherMutationsData },
         ] = await Promise.all([
           supabase
             .from("discord_items")
@@ -997,12 +1301,32 @@ export function startAdminAndHealthServer(): void {
             .select("*")
             .eq("id", 1)
             .maybeSingle(),
+          supabase
+            .from("discord_weather_state")
+            .select("*")
+            .eq("id", 1)
+            .maybeSingle(),
+          supabase
+            .from("discord_weathers")
+            .select("*")
+            .order("weight", { ascending: false }),
+          supabase
+            .from("discord_mutations")
+            .select("*")
+            .order("price_bonus_mult", { ascending: true }),
+          supabase
+            .from("discord_weather_mutations")
+            .select("*")
+            .order("weather_code", { ascending: true }),
         ]);
 
         const items = itemsData ?? [];
         const recipes = recipesData ?? [];
         const gachaPacks = gachaPacksData ?? [];
         const gachaPackItems = gachaPackItemsData ?? [];
+        const weathers = weathersData ?? [];
+        const mutationsList = mutationsData ?? [];
+        const weatherMutations = weatherMutationsData ?? [];
         const itemMap = new Map(items.map((i) => [i.code, i]));
         const itemNameMap = new Map(items.map((i) => [i.code, i.name]));
         const shopPricingMap = new Map(
@@ -1230,6 +1554,117 @@ export function startAdminAndHealthServer(): void {
 
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
         const pwAttr = escapeHtml(pw);
+
+        const weatherMap = new Map(weathers.map((w) => [String(w.code), w]));
+        const mutMap = new Map(mutationsList.map((m) => [String(m.code), m]));
+
+        const curWeatherCode = String(
+          weatherStateData?.current_weather_code ?? ""
+        );
+        const curWeather = curWeatherCode ? weatherMap.get(curWeatherCode) : null;
+        const curEndsAt = weatherStateData?.ends_at
+          ? new Date(String(weatherStateData.ends_at)).toLocaleString("vi-VN")
+          : "Chưa có";
+
+        const weatherOptionsHtml = weathers
+          .map(
+            (w) =>
+              `<option value="${escapeHtml(String(w.code))}" ${String(w.code) === curWeatherCode ? "selected" : ""}>${escapeHtml(String(w.icon ?? "🌤️"))} ${escapeHtml(String(w.name))} (${escapeHtml(String(w.code))})</option>`
+          )
+          .join("");
+
+        const mutationOptionsHtml = mutationsList
+          .map(
+            (m) =>
+              `<option value="${escapeHtml(String(m.code))}">${escapeHtml(String(m.icon ?? "✨"))} ${escapeHtml(String(m.name))} (${escapeHtml(String(m.code))})</option>`
+          )
+          .join("");
+
+        const weatherRowsHtml = weathers
+          .map((w) => {
+            const chancePct = Math.round(Number(w.user_trigger_chance ?? 0) * 100);
+            const isCurrent = String(w.code) === curWeatherCode;
+            return [
+              "<tr>",
+              `  <td><strong>${escapeHtml(String(w.icon ?? "🌤️"))} ${escapeHtml(String(w.name))}</strong>${isCurrent ? ' <span class="badge-on">Đang chạy</span>' : ""}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(String(w.code))}</code></td>`,
+              `  <td>${Number(w.duration_seconds ?? 300)}s</td>`,
+              `  <td>${Number(w.tick_interval_seconds ?? 30)}s</td>`,
+              `  <td>${Number(w.user_trigger_chance ?? 0)} (${chancePct}%)</td>`,
+              `  <td>${Number(w.random_plot_count ?? 1)} ô</td>`,
+              `  <td>${Number(w.weight ?? 0)}</td>`,
+              "  <td>",
+              `    <button type="button" class="btn-edit" data-code="${escapeHtml(String(w.code))}" data-name="${escapeHtml(String(w.name))}" data-icon="${escapeHtml(String(w.icon ?? "🌤️"))}" data-desc="${escapeHtml(String(w.description ?? ""))}" data-duration="${Number(w.duration_seconds ?? 300)}" data-tick="${Number(w.tick_interval_seconds ?? 30)}" data-chance="${Number(w.user_trigger_chance ?? 0)}" data-plots="${Number(w.random_plot_count ?? 1)}" data-weight="${Number(w.weight ?? 10)}" onclick="editWeather(this)">Sửa</button>`,
+              '    <form method="POST" action="/admin/force-weather" style="display:inline;margin-left:4px">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="weather_code" value="${escapeHtml(String(w.code))}" />`,
+              '      <button type="submit" style="background:#0284c7;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Ép bật</button>',
+              "    </form>",
+              "  </td>",
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
+
+        const mutationRowsHtml = mutationsList
+          .map((m) => {
+            const bonusPct = Math.round(Number(m.price_bonus_mult ?? 0) * 100);
+            return [
+              "<tr>",
+              `  <td><strong>${escapeHtml(String(m.icon ?? "✨"))} ${escapeHtml(String(m.name))}</strong><br><code style="color:#94a3b8;font-size:12px">${escapeHtml(String(m.code))}</code></td>`,
+              `  <td>+${Number(m.price_bonus_mult ?? 0)}x <em>(+${bonusPct}%)</em></td>`,
+              `  <td>${Number(m.max_per_crop ?? 1)}</td>`,
+              `  <td>${escapeHtml(String(m.description ?? ""))}</td>`,
+              `  <td><button type="button" class="btn-edit" data-code="${escapeHtml(String(m.code))}" data-name="${escapeHtml(String(m.name))}" data-icon="${escapeHtml(String(m.icon ?? "✨"))}" data-desc="${escapeHtml(String(m.description ?? ""))}" data-mult="${Number(m.price_bonus_mult ?? 0)}" data-max="${Number(m.max_per_crop ?? 1)}" onclick="editMutation(this)">Sửa</button></td>`,
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
+
+        const weatherWeightTotals = new Map<string, number>();
+        for (const wm of weatherMutations) {
+          if (wm.is_active !== false && Number(wm.weight ?? 0) > 0) {
+            const wc = String(wm.weather_code);
+            weatherWeightTotals.set(
+              wc,
+              (weatherWeightTotals.get(wc) ?? 0) + Number(wm.weight ?? 0)
+            );
+          }
+        }
+
+        const weatherMutationRowsHtml = weatherMutations
+          .map((wm) => {
+            const wCode = String(wm.weather_code);
+            const mCode = String(wm.mutation_code);
+            const wDef = weatherMap.get(wCode);
+            const mDef = mutMap.get(mCode);
+            const active = wm.is_active !== false;
+            const totalW = weatherWeightTotals.get(wCode) ?? 0;
+            const pct =
+              active && totalW > 0
+                ? ((Number(wm.weight ?? 0) / totalW) * 100)
+                    .toFixed(1)
+                    .replace(/\.0$/, "")
+                : "0";
+            return [
+              "<tr>",
+              `  <td>${wDef ? `${escapeHtml(String(wDef.icon ?? "🌤️"))} <strong>${escapeHtml(String(wDef.name))}</strong>` : escapeHtml(wCode)}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(wCode)}</code></td>`,
+              `  <td>${mDef ? `${escapeHtml(String(mDef.icon ?? "✨"))} <strong>${escapeHtml(String(mDef.name))}</strong>` : escapeHtml(mCode)}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(mCode)}</code></td>`,
+              `  <td>${Number(wm.weight ?? 0)}</td>`,
+              `  <td><strong>${pct}%</strong></td>`,
+              `  <td>${active ? '<span class="badge-on">Đang bật</span>' : '<span class="badge-off">Đang tắt</span>'}</td>`,
+              "  <td>",
+              `    <button type="button" class="btn-edit" data-weather="${escapeHtml(wCode)}" data-mutation="${escapeHtml(mCode)}" data-weight="${Number(wm.weight ?? 10)}" data-active="${active ? "1" : "0"}" onclick="editWeatherMutation(this)">Sửa</button>`,
+              '    <form method="POST" action="/admin/delete-weather-mutation" style="display:inline;margin-left:4px" onsubmit="return confirm(\'Xóa dòng ghép thời tiết - đột biến này?\')">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="weather_code" value="${escapeHtml(wCode)}" />`,
+              `      <input type="hidden" name="mutation_code" value="${escapeHtml(mCode)}" />`,
+              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
+              "    </form>",
+              "  </td>",
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
         const noticeText = customMsg
           ? escapeHtml(customMsg)
           : "Đã lưu dữ liệu và cập nhật hệ thống thành công!";
@@ -1275,10 +1710,67 @@ export function startAdminAndHealthServer(): void {
         const clientScript = [
           "<script>",
           "function switchTab(tab) {",
-          "  ['items', 'recipes', 'shop', 'import', 'gacha'].forEach(function(t) {",
+          "  ['items', 'recipes', 'shop', 'import', 'gacha', 'weather'].forEach(function(t) {",
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
+          "}",
+          "function editWeather(btn) {",
+          "  switchTab('weather');",
+          "  document.getElementById('w-code').value = btn.dataset.code || '';",
+          "  document.getElementById('w-name').value = btn.dataset.name || '';",
+          "  document.getElementById('w-icon').value = btn.dataset.icon || '🌤️';",
+          "  document.getElementById('w-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('w-duration').value = btn.dataset.duration || '300';",
+          "  document.getElementById('w-tick').value = btn.dataset.tick || '30';",
+          "  document.getElementById('w-chance').value = btn.dataset.chance || '0.3';",
+          "  document.getElementById('w-plots').value = btn.dataset.plots || '1';",
+          "  document.getElementById('w-weight').value = btn.dataset.weight || '10';",
+          "  document.getElementById('weather-form-title').textContent = 'Đang sửa thời tiết: ' + (btn.dataset.name || btn.dataset.code);",
+          "  document.getElementById('weather-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
+          "function resetWeatherForm() {",
+          "  document.getElementById('weather-form').reset();",
+          "  document.getElementById('w-icon').value = '🌤️';",
+          "  document.getElementById('w-duration').value = '300';",
+          "  document.getElementById('w-tick').value = '30';",
+          "  document.getElementById('w-chance').value = '0.3';",
+          "  document.getElementById('w-plots').value = '1';",
+          "  document.getElementById('w-weight').value = '10';",
+          "  document.getElementById('weather-form-title').textContent = 'Thêm mới hoặc Cập nhật cấu hình Thời tiết';",
+          "}",
+          "function editMutation(btn) {",
+          "  switchTab('weather');",
+          "  document.getElementById('m-code').value = btn.dataset.code || '';",
+          "  document.getElementById('m-name').value = btn.dataset.name || '';",
+          "  document.getElementById('m-icon').value = btn.dataset.icon || '✨';",
+          "  document.getElementById('m-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('m-mult').value = btn.dataset.mult || '0.5';",
+          "  document.getElementById('m-max').value = btn.dataset.max || '1';",
+          "  document.getElementById('mutation-form-title').textContent = 'Đang sửa đột biến: ' + (btn.dataset.name || btn.dataset.code);",
+          "  document.getElementById('mutation-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
+          "function resetMutationForm() {",
+          "  document.getElementById('mutation-form').reset();",
+          "  document.getElementById('m-icon').value = '✨';",
+          "  document.getElementById('m-mult').value = '0.5';",
+          "  document.getElementById('m-max').value = '1';",
+          "  document.getElementById('mutation-form-title').textContent = 'Thêm mới hoặc Cập nhật Đột biến (discord_mutations)';",
+          "}",
+          "function editWeatherMutation(btn) {",
+          "  switchTab('weather');",
+          "  document.getElementById('wm-weather').value = btn.dataset.weather || '';",
+          "  document.getElementById('wm-mutation').value = btn.dataset.mutation || '';",
+          "  document.getElementById('wm-weight').value = btn.dataset.weight || '10';",
+          "  document.getElementById('wm-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('wm-form-title').textContent = 'Đang sửa ghép: ' + (btn.dataset.weather || '') + ' → ' + (btn.dataset.mutation || '');",
+          "  document.getElementById('wm-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
+          "function resetWeatherMutationForm() {",
+          "  document.getElementById('wm-form').reset();",
+          "  document.getElementById('wm-weight').value = '10';",
+          "  document.getElementById('wm-active').checked = true;",
+          "  document.getElementById('wm-form-title').textContent = 'Ghép Đột biến vào Thời tiết (discord_weather_mutations)';",
           "}",
           "function editItem(btn) {",
           "  switchTab('items');",
@@ -1431,6 +1923,7 @@ export function startAdminAndHealthServer(): void {
           `      <button type="button" id="btn-tab-shop" class="tab-btn ${activeTab === "shop" ? "active" : ""}" onclick="switchTab('shop')">3. Shop &amp; Biến động</button>`,
           `      <button type="button" id="btn-tab-import" class="tab-btn ${activeTab === "import" ? "active" : ""}" onclick="switchTab('import')">4. Nhập JSON</button>`,
           `      <button type="button" id="btn-tab-gacha" class="tab-btn ${activeTab === "gacha" ? "active" : ""}" onclick="switchTab('gacha')">5. Túi Hạt &amp; Mở rộng (${gachaPacks.length})</button>`,
+      `      <button type="button" id="btn-tab-weather" class="tab-btn ${activeTab === "weather" ? "active" : ""}" onclick="switchTab('weather')">6. Thời tiết &amp; Đột biến (${weathers.length})</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -1571,6 +2064,69 @@ export function startAdminAndHealthServer(): void {
           "        </div>",
           '        <button type="submit" class="btn-submit">Lưu cấu hình mở rộng</button>',
           "      </form>",
+          "    </div>",
+          `    <div id="panel-weather" class="tab-panel ${activeTab === "weather" ? "active" : ""}">`,
+          '      <form class="card" method="POST" action="/admin/force-weather">',
+          '        <h3 style="margin-top:0">Thời tiết hiện tại &amp; Ép đổi thời tiết ngay</h3>',
+          `        <p style="margin:6px 0 12px;color:#cbd5e1">Đang kích hoạt: <strong>${curWeather ? `${escapeHtml(String(curWeather.icon ?? "🌤️"))} ${escapeHtml(String(curWeather.name))}` : escapeHtml(curWeatherCode || "Chưa có")}</strong> • Hết hạn lúc: <code>${escapeHtml(curEndsAt)}</code></p>`,
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Chọn thời tiết muốn ép đổi ngay</label><select name="weather_code" required>${weatherOptionsHtml || '<option value="">Chưa có thời tiết nào</option>'}</select></div>`,
+          '          <div style="display:flex;align-items:flex-end"><button type="submit" class="btn-submit" style="background:#0284c7;color:#fff;width:100%">Ép đổi thời tiết ngay</button></div>',
+          "        </div>",
+          "      </form>",
+          '      <form id="weather-form" class="card" method="POST" action="/admin/save-weather">',
+          '        <h3 id="weather-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật cấu hình Thời tiết</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          '          <div><label>Mã thời tiết (code)</label><input id="w-code" name="code" placeholder="vd: mua_linh_lo" required /></div>',
+          '          <div><label>Tên hiển thị</label><input id="w-name" name="name" placeholder="vd: Mưa Linh Lộ" required /></div>',
+          '          <div><label>Icon (emoji)</label><input id="w-icon" name="icon" value="🌤️" /></div>',
+          '          <div><label>Thời lượng (duration_seconds)</label><input id="w-duration" type="number" min="10" name="duration_seconds" value="300" required /></div>',
+          '          <div><label>Chu kỳ tick (tick_interval_seconds)</label><input id="w-tick" type="number" min="5" name="tick_interval_seconds" value="30" required /></div>',
+          '          <div><label>Tỉ lệ trúng mỗi nhịp (user_trigger_chance, 0..1)</label><input id="w-chance" type="number" step="0.01" min="0" max="1" name="user_trigger_chance" value="0.3" required /></div>',
+          '          <div><label>Số ô roll ngẫu nhiên (random_plot_count)</label><input id="w-plots" type="number" min="0" name="random_plot_count" value="1" required /></div>',
+          '          <div><label>Trọng số xuất hiện (weight)</label><input id="w-weight" type="number" min="0" name="weight" value="10" required /></div>',
+          "        </div>",
+          '        <label>Mô tả thời tiết</label><textarea id="w-desc" name="description" rows="2"></textarea>',
+          '        <button type="submit" class="btn-submit">Lưu cấu hình thời tiết</button>',
+          '        <button type="button" class="btn-reset" onclick="resetWeatherForm()">Nhập mới</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Danh sách Thời tiết (discord_weathers)</h3><div style="overflow-x:auto"><table><thead><tr><th>Thời tiết</th><th>Thời lượng</th><th>Chu kỳ tick</th><th>Tỉ lệ/nhịp</th><th>Số ô roll</th><th>Trọng số</th><th>Thao tác</th></tr></thead><tbody>',
+          weatherRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có cấu hình thời tiết nào.</td></tr>',
+          "      </tbody></table></div></div>",
+          '      <form id="mutation-form" class="card" method="POST" action="/admin/save-mutation">',
+          '        <h3 id="mutation-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật Đột biến (discord_mutations)</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          '          <div><label>Mã đột biến (code)</label><input id="m-code" name="code" placeholder="vd: linh_lo" required /></div>',
+          '          <div><label>Tên đột biến</label><input id="m-name" name="name" placeholder="vd: Linh Lộ" required /></div>',
+          '          <div><label>Icon (emoji)</label><input id="m-icon" name="icon" value="✨" /></div>',
+          '          <div><label>Hệ số cộng giá (price_bonus_mult, vd: 0.5 = +50%)</label><input id="m-mult" type="number" step="0.05" min="0" name="price_bonus_mult" value="0.5" required /></div>',
+          '          <div><label>Số lượng tối đa / cây (max_per_crop)</label><input id="m-max" type="number" min="1" name="max_per_crop" value="1" required /></div>',
+          "        </div>",
+          '        <label>Mô tả đột biến</label><textarea id="m-desc" name="description" rows="2"></textarea>',
+          '        <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Lưu đột biến</button>',
+          '        <button type="button" class="btn-reset" onclick="resetMutationForm()">Nhập mới</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Danh sách Đột biến (discord_mutations)</h3><div style="overflow-x:auto"><table><thead><tr><th>Đột biến</th><th>Hệ số cộng giá</th><th>Max/cây</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
+          mutationRowsHtml || '<tr><td colspan="5" style="color:#94a3b8">Chưa có đột biến nào.</td></tr>',
+          "      </tbody></table></div></div>",
+          '      <form id="wm-form" class="card" method="POST" action="/admin/save-weather-mutation">',
+          '        <h3 id="wm-form-title" style="margin-top:0">Ghép Đột biến vào Thời tiết (discord_weather_mutations)</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Thời tiết (weather_code)</label><select id="wm-weather" name="weather_code" required>${weatherOptionsHtml || '<option value="">Chưa có thời tiết</option>'}</select></div>`,
+          `          <div><label>Đột biến (mutation_code)</label><select id="wm-mutation" name="mutation_code" required>${mutationOptionsHtml || '<option value="">Chưa có đột biến</option>'}</select></div>`,
+          '          <div><label>Trọng số (weight)</label><input id="wm-weight" type="number" min="0" name="weight" value="10" required /></div>',
+          '          <div style="display:flex;align-items:flex-end;padding-bottom:8px"><label class="inline-check" style="margin:0"><input id="wm-active" type="checkbox" name="is_active" value="1" checked /> Đang bật (is_active)</label></div>',
+          "        </div>",
+          '        <button type="submit" class="btn-submit">Lưu ghép thời tiết - đột biến</button>',
+          '        <button type="button" class="btn-reset" onclick="resetWeatherMutationForm()">Nhập mới</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Bảng discord_weather_mutations</h3><div style="overflow-x:auto"><table><thead><tr><th>Thời tiết</th><th>Đột biến</th><th>Trọng số</th><th>Tỉ lệ thực tế</th><th>Trạng thái</th><th>Thao tác</th></tr></thead><tbody>',
+          weatherMutationRowsHtml || '<tr><td colspan="6" style="color:#94a3b8">Chưa có dữ liệu ghép thời tiết - đột biến nào.</td></tr>',
+          "      </tbody></table></div></div>",
           "    </div>",
           "  </div>",
           clientScript,

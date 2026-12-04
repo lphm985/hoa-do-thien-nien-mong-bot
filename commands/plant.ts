@@ -466,6 +466,17 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
+  // Reset mảng mutations trên các ô vừa trồng để cây mới không dính đột biến cũ
+  const { error: resetMutErr } = await supabase
+    .from("discord_farm_plots")
+    .update({ mutations: [] })
+    .eq("discord_id", message.author.id)
+    .in("plot_index", planted);
+
+  if (resetMutErr) {
+    console.error("Lỗi reset mutations khi gieo hạt:", resetMutErr);
+  }
+
   const lines = [
     `🌱 Đã gieo **x${planted.length} ${seedDef.name}** vào các ô: **${planted.map((n) => `#${n}`).join(", ")}**!`,
     `⏳ Thời gian sinh trưởng: **${formatDuration(res.grow_seconds ?? 120)}** | Hạt giống còn lại: **x${res.remaining_seeds ?? 0}**.`,
