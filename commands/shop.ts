@@ -73,7 +73,7 @@ type UserCropRow = {
   crop_id?: string | number | null;
   discord_id: string;
   item_code: string;
-  weight_kg: number | null;
+  weight_kg: number | string | null;
   mutation?: string | null;
   quantity?: number | null;
   display_id?: string | null;
@@ -201,7 +201,6 @@ async function updateUserPoints(
   return !error;
 }
 
-// Hàm trừ nông sản trong discord_user_crops và xác nhận dòng thực sự bị xóa/giảm
 async function deductCropFromBag(
   discordId: string,
   crop: UserCropRow,
@@ -210,21 +209,13 @@ async function deductCropFromBag(
   const rowQty = Number(crop.quantity ?? 1);
   const newQty = rowQty - takeQty;
 
-  const matchCropRow = <
+  const applyExactCropFilter = <
     T extends {
       eq: (col: string, val: unknown) => T;
-      is: (col: string, val: null) => T;
     },
   >(
     query: T
   ): T => {
-    if (crop.id !== undefined && crop.id !== null) {
-      return query.eq("id", crop.id);
-    }
-    if (crop.crop_id !== undefined && crop.crop_id !== null) {
-      return query.eq("crop_id", crop.crop_id);
-    }
-
     let q = query
       .eq("discord_id", discordId)
       .eq("item_code", crop.item_code);
@@ -234,23 +225,25 @@ async function deductCropFromBag(
       crop.display_id !== null &&
       String(crop.display_id).trim() !== ""
     ) {
-      return q.eq("display_id", crop.display_id);
+      q = q.eq("display_id", String(crop.display_id));
     }
 
     if (crop.weight_kg !== undefined && crop.weight_kg !== null) {
       q = q.eq("weight_kg", crop.weight_kg);
     }
-    if (crop.mutation === null) {
-      q = q.is("mutation", null);
-    } else if (crop.mutation !== undefined) {
+
+    if (crop.mutation === null || crop.mutation === undefined) {
+      q = q.eq("mutation", "");
+    } else {
       q = q.eq("mutation", crop.mutation);
     }
+
     return q;
   };
 
   if (newQty <= 0) {
     const delQuery = supabase.from("discord_user_crops").delete();
-    const { data, error } = await matchCropRow(delQuery).select("*");
+    const { data, error } = await applyExactCropFilter(delQuery).select("*");
 
     if (error) {
       console.error("Lỗi xóa discord_user_crops:", error);
@@ -260,7 +253,7 @@ async function deductCropFromBag(
       return {
         ok: false,
         errorMsg:
-          "Supabase trả về 0 dòng bị xóa trên bảng `discord_user_crops` (kiểm tra Policy RLS DELETE).",
+          "Supabase trả về 0 dòng bị xóa trên bảng `discord_user_crops` (kiểm tra Policy RLS DELETE hoặc khớp cột `display_id`/`weight_kg`).",
       };
     }
     return { ok: true };
@@ -269,7 +262,7 @@ async function deductCropFromBag(
   const updQuery = supabase
     .from("discord_user_crops")
     .update({ quantity: newQty });
-  const { data, error } = await matchCropRow(updQuery).select("*");
+  const { data, error } = await applyExactCropFilter(updQuery).select("*");
 
   if (error) {
     console.error("Lỗi cập nhật discord_user_crops:", error);
@@ -285,7 +278,6 @@ async function deductCropFromBag(
   return { ok: true };
 }
 
-// Hàm trừ vật phẩm xếp chồng trong discord_user_items và xác nhận đã trừ thành công
 async function deductStackItemFromBag(
   discordId: string,
   itemCode: string,
@@ -791,7 +783,7 @@ async function handleSellCommand(
 ): Promise<void> {
   if (!rawSellArgs) {
     await message.reply(
-      "Nhập tên/mã vật phẩm, `#ID` nông sản hoặc `all` để bán toàn bộ nông sản! Ví dụ: `!shop sell cai_xanh all`, `!shop sell #123456`, `!shop sell all`."
+      "Nhập tên/mã vật phẩm, `#ID` nông sản hoặc `all` để bán toàn bộ nông sản! Ví dụ: `!shop sell plant8 all`, `!shop sell #184496`, `!shop sell all`."
     );
     return;
   }
@@ -881,7 +873,7 @@ async function handleSellCommand(
     return;
   }
 
-  // Trường hợp 2: Bán trực tiếp 1 cây nông sản theo #ID (!shop sell #123456)
+  // Trường hợp 2: Bán trực tiếp 1 cây nông sản theo #ID (!shop sell #184496)
   const idMatch = rawSellArgs.match(/^#?(\d{6})$/);
   if (idMatch) {
     const displayId = idMatch[1];
