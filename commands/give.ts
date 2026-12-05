@@ -5,14 +5,23 @@ import {
   type Message,
 } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
-import { findItemByCodeOrName, formatItemName } from "../items.js";
+import {
+  findItemByCodeOrName,
+  formatItemName,
+  getItemByCode,
+} from "../items.js";
+import {
+  extractMutationCodes,
+  formatMutationBadges,
+  getMutationMap,
+} from "../mutations.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
   name: "give",
-  command: "!give @user <item> [kg] [sl]",
+  command: "!give @user <#ID | item> [kg] [sl]",
   description:
-    "Tặng vật phẩm hoặc chọn đúng cây theo số kg từ kho của bạn cho người khác.",
+    "Tặng vật phẩm hoặc chọn đúng cây (kèm chỉ số kg & đột biến) từ kho của bạn cho người khác.",
 };
 
 type TransferResult = {
@@ -21,11 +30,16 @@ type TransferResult = {
   current_qty?: number;
   sender_qty?: number;
   receiver_qty?: number;
+  display_id?: string;
+  mutations?: string[];
 };
 
 type UserCropRow = {
+  display_id: string | null;
+  item_code: string;
   weight_kg: number;
-  mutation: string;
+  mutation: string | null;
+  mutations: string[] | null;
   quantity: number;
 };
 
@@ -33,7 +47,8 @@ export async function execute(message: Message): Promise<void> {
   const targetUser = message.mentions.users.first();
   if (!targetUser) {
     await message.reply(
-      "Cú pháp: `!give @nguoi_nhan <tên_vật_phẩm> [số_kg] [số_lượng]`\nVí dụ: `!give @ten Thanh Thủy Hoa 12.5kg` hoặc `!give @ten linh_huong 2`"
+      "Cú pháp: `!give @nguoi_nhan <#ID | tên_vật_phẩm> [số_kg] [số_lượng]`\n" +
+        "Ví dụ: `!give @ten #482910`, `!give @ten Thanh Thủy Hoa 12.5kg` hoặc `!give @ten linh_huong 2`"
     );
     return;
   }
@@ -56,7 +71,74 @@ export async function execute(message: Message): Promise<void> {
 
   if (!withoutCmd) {
     await message.reply(
-      "Bạn chưa nhập vật phẩm muốn tặng. Ví dụ: `!give @ten Thanh Thủy Hoa`"
+      "Bạn chưa nhập vật phẩm muốn tặng. Ví dụ: `!give @ten Thanh Thủy Hoa` hoặc `!give @ten #482910`"
+    );
+    return;
+  }
+
+  // Nhánh 0: Tặng trực tiếp nông sản bằng mã ID 6 số (!give @ten #482910 [sl])
+  const idMatch = withoutCmd.match(/^#?(\d{6})(?:\s+(\d+))?$/);
+  if (idMatch) {
+    const targetDisplayId = idMatch[1];
+    const qty = idMatch[2]
+      ? Math.max(1, Number.parseInt(idMatch[2], 10))
+      : 1;
+
+    const [{ data: cropRow }, mutMap] = await Promise.all([
+      supabase
+        .from("discord_user_crops")
+        .select("*")
+        .eq("discord_id", message.author.id)
+        .eq("display_id", targetDisplayId)
+        .gt("quantity", 0)
+        .maybeSingle(),
+      getMutationMap().catch(() => new Map()),
+    ]);
+
+    if (!cropRow) {
+      await message.reply(
+        `Không tìm thấy cây có mã \`#${targetDisplayId}\` trong kho của bạn.`
+      );
+      return;
+    }
+
+    const row = cropRow as UserCropRow;
+    const w = Number(row.weight_kg);
+    const { data, error } = await supabase.rpc("transfer_user_crop", {
+      p_sender_id: message.author.id,
+      p_receiver_id: targetUser.id,
+      p_item_code: row.item_code,
+      p_weight_kg: w,
+      p_mutation: row.mutation ?? "",
+      p_quantity: qty,
+      p_display_id: targetDisplayId,
+    });
+
+    if (error) {
+      console.error("Lỗi transfer_user_crop theo display_id:", error);
+      await message.reply("Có lỗi khi tặng cây, thử lại sau nhé.");
+      return;
+    }
+
+    const res = data as TransferResult | null;
+    if (!res?.ok) {
+      await message.reply(
+        `Bạn không đủ số lượng cây \`#${targetDisplayId}\` (hiện có **x${res?.current_qty ?? 0}**).`
+      );
+      return;
+    }
+
+    const def = await getItemByCode(row.item_code);
+    const formattedItem = formatItemName(
+      def?.name ?? row.item_code,
+      def?.rarity
+    );
+    const mutCodes = extractMutationCodes(row);
+    const mutBadge = formatMutationBadges(mutCodes, mutMap);
+    const mutStr = mutBadge ? ` • ${mutBadge}` : "";
+
+    await message.reply(
+      `🎁 <@${message.author.id}> đã tặng \`x${qty}\` ${formattedItem} (**${w}kg** • \`#${res.display_id ?? targetDisplayId}\`${mutStr}) cho <@${targetUser.id}>!`
     );
     return;
   }
@@ -92,14 +174,48 @@ export async function execute(message: Message): Promise<void> {
 
   // Nhánh 1: Nông sản có cân nặng (baseKg > 0)
   if (itemDef.baseKg > 0) {
+    const mutMap = await getMutationMap().catch(() => new Map());
+
+    let query = supabase
+      .from("discord_user_crops")
+      .select("*")
+      .eq("discord_id", message.author.id)
+      .eq("item_code", itemDef.code)
+      .gte("quantity", quantity)
+      .order("weight_kg", { ascending: false });
+
     if (weightKg !== null) {
+      query = query.eq("weight_kg", weightKg);
+    }
+
+    const { data: cropRowsData, error: fetchErr } = await query;
+    if (fetchErr) {
+      console.error("Lỗi đọc discord_user_crops trong give:", fetchErr);
+      await message.reply("Có lỗi khi đọc kho nông sản, thử lại sau nhé.");
+      return;
+    }
+
+    const cropRows = (cropRowsData ?? []) as UserCropRow[];
+    if (cropRows.length === 0) {
+      const kgHint = weightKg !== null ? ` mức \`${weightKg}kg\`` : "";
+      await message.reply(
+        `Bạn không có cây ${formattedItem}${kgHint} nào đủ số lượng **x${quantity}** để tặng.`
+      );
+      return;
+    }
+
+    // Nếu chỉ có đúng 1 cây khớp -> chuyển trực tiếp và giữ nguyên mutations
+    if (cropRows.length === 1) {
+      const chosen = cropRows[0];
+      const w = Number(chosen.weight_kg);
       const { data, error } = await supabase.rpc("transfer_user_crop", {
         p_sender_id: message.author.id,
         p_receiver_id: targetUser.id,
         p_item_code: itemDef.code,
-        p_weight_kg: weightKg,
-        p_mutation: "",
+        p_weight_kg: w,
+        p_mutation: chosen.mutation ?? "",
         p_quantity: quantity,
+        p_display_id: chosen.display_id ?? null,
       });
 
       if (error) {
@@ -110,61 +226,22 @@ export async function execute(message: Message): Promise<void> {
 
       const res = data as TransferResult | null;
       if (!res?.ok) {
-        await message.reply(
-          `Bạn không đủ \`${weightKg}kg\` ${formattedItem} (hiện có **x${res?.current_qty ?? 0}**, cần **x${quantity}**).`
-        );
-        return;
-      }
-
-      await message.reply(
-        `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} (**${weightKg}kg**) cho <@${targetUser.id}>!\n` +
-          `Mức ${weightKg}kg của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
-      );
-      return;
-    }
-
-    // Không chỉ định kg -> lấy các cây đủ số lượng trong kho
-    const { data: cropRowsData } = await supabase
-      .from("discord_user_crops")
-      .select("weight_kg, mutation, quantity")
-      .eq("discord_id", message.author.id)
-      .eq("item_code", itemDef.code)
-      .gte("quantity", quantity)
-      .order("weight_kg", { ascending: false });
-
-    const cropRows = (cropRowsData ?? []) as UserCropRow[];
-    if (cropRows.length === 0) {
-      await message.reply(
-        `Bạn không có cây ${formattedItem} nào đủ số lượng **x${quantity}** để tặng.`
-      );
-      return;
-    }
-
-    if (cropRows.length === 1) {
-      const w = Number(cropRows[0].weight_kg);
-      const { data } = await supabase.rpc("transfer_user_crop", {
-        p_sender_id: message.author.id,
-        p_receiver_id: targetUser.id,
-        p_item_code: itemDef.code,
-        p_weight_kg: w,
-        p_mutation: cropRows[0].mutation ?? "",
-        p_quantity: quantity,
-      });
-
-      const res = data as TransferResult | null;
-      if (!res?.ok) {
         await message.reply("Không thể thực hiện tặng cây lúc này.");
         return;
       }
 
+      const mutCodes = extractMutationCodes(chosen);
+      const mutBadge = formatMutationBadges(mutCodes, mutMap);
+      const mutStr = mutBadge ? ` • ${mutBadge}` : "";
+      const idStr = res.display_id ? ` • \`#${res.display_id}\`` : "";
+
       await message.reply(
-        `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} (**${w}kg**) cho <@${targetUser.id}>!\n` +
-          `Mức ${w}kg của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`
+        `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} (**${w}kg**${idStr}${mutStr}) cho <@${targetUser.id}>!`
       );
       return;
     }
 
-    // Nhiều mức kg -> hiện Menu chọn đúng cây muốn tặng
+    // Nhiều cây khớp -> hiện Menu chọn chính xác từng cây (kèm ID & đột biến)
     const selectId = `give_crop_select_${message.id}`;
     const menuRow =
       new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(
@@ -172,12 +249,22 @@ export async function execute(message: Message): Promise<void> {
           .setCustomId(selectId)
           .setPlaceholder(`Chọn cây ${itemDef.name} muốn tặng...`)
           .addOptions(
-            cropRows.slice(0, 25).map((r) => {
+            cropRows.slice(0, 25).map((r, idx) => {
               const w = Number(r.weight_kg);
+              const mutCodes = extractMutationCodes(r);
+              const mutNames = mutCodes
+                .map((c) => mutMap.get(c)?.name ?? c)
+                .join(", ");
+              const idLabel = r.display_id ? `#${r.display_id} • ` : "";
+              const mutLabel = mutNames ? ` [${mutNames}]` : "";
+
               return {
-                label: `${w}kg (Hiện có: x${r.quantity})`,
-                description: `Tặng x${quantity} cây ${w}kg cho ${targetUser.displayName}`,
-                value: `${w}|${r.mutation ?? ""}`,
+                label: `${idLabel}${w}kg${mutLabel} (x${r.quantity})`.slice(0, 100),
+                description: `Tặng x${quantity} cây này cho ${targetUser.displayName}`.slice(
+                  0,
+                  100
+                ),
+                value: String(idx),
               };
             })
           )
@@ -196,17 +283,35 @@ export async function execute(message: Message): Promise<void> {
           i.customId === selectId && i.user.id === message.author.id,
       });
 
-      const [chosenW, chosenMut] = selectInt.values[0].split("|");
-      const weightNum = Number(chosenW);
+      const chosenIdx = Number.parseInt(selectInt.values[0], 10);
+      const chosen = cropRows[chosenIdx];
+      if (!chosen) {
+        await selectInt.update({
+          content: "Không tìm thấy lựa chọn hợp lệ.",
+          components: [],
+        });
+        return;
+      }
 
-      const { data } = await supabase.rpc("transfer_user_crop", {
+      const weightNum = Number(chosen.weight_kg);
+      const { data, error } = await supabase.rpc("transfer_user_crop", {
         p_sender_id: message.author.id,
         p_receiver_id: targetUser.id,
         p_item_code: itemDef.code,
         p_weight_kg: weightNum,
-        p_mutation: chosenMut ?? "",
+        p_mutation: chosen.mutation ?? "",
         p_quantity: quantity,
+        p_display_id: chosen.display_id ?? null,
       });
+
+      if (error) {
+        console.error("Lỗi transfer_user_crop sau khi chọn:", error);
+        await selectInt.update({
+          content: "Có lỗi khi chuyển cây, thử lại sau nhé.",
+          components: [],
+        });
+        return;
+      }
 
       const res = data as TransferResult | null;
       if (!res?.ok) {
@@ -217,10 +322,14 @@ export async function execute(message: Message): Promise<void> {
         return;
       }
 
+      const mutCodes = extractMutationCodes(chosen);
+      const mutBadge = formatMutationBadges(mutCodes, mutMap);
+      const mutStr = mutBadge ? ` • ${mutBadge}` : "";
+      const idStr = res.display_id ? ` • \`#${res.display_id}\`` : "";
+
       await selectInt.update({
         content:
-          `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} (**${weightNum}kg**) cho <@${targetUser.id}>!\n` +
-          `Mức ${weightNum}kg của bạn còn: **x${res.sender_qty}** | Kho của <@${targetUser.id}> có: **x${res.receiver_qty}**.`,
+          `🎁 <@${message.author.id}> đã tặng \`x${quantity}\` ${formattedItem} (**${weightNum}kg**${idStr}${mutStr}) cho <@${targetUser.id}>!`,
         components: [],
       });
     } catch {
