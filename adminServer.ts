@@ -92,6 +92,34 @@ type JsonItemInput = {
   recipe?: JsonRecipeInput | null;
 };
 
+type JsonWeatherInput = {
+  code?: unknown;
+  name?: unknown;
+  icon?: unknown;
+  description?: unknown;
+  duration_seconds?: unknown;
+  tick_interval_seconds?: unknown;
+  user_trigger_chance?: unknown;
+  random_plot_count?: unknown;
+  weight?: unknown;
+};
+
+type JsonMutationInput = {
+  code?: unknown;
+  name?: unknown;
+  icon?: unknown;
+  description?: unknown;
+  price_bonus_mult?: unknown;
+  max_per_crop?: unknown;
+};
+
+type JsonWeatherMutationInput = {
+  weather_code?: unknown;
+  mutation_code?: unknown;
+  weight?: unknown;
+  is_active?: unknown;
+};
+
 export function startAdminAndHealthServer(): void {
   const port = process.env.PORT || 3000;
 
@@ -393,7 +421,7 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
-      // 5. Nhập hàng loạt từ JSON (Tab 4)
+      // 5. Nhập hàng loạt từ JSON (Tab 4) — hỗ trợ đầy đủ items, recipes, weathers, mutations, weather_mutations
       if (req.method === "POST" && reqUrl.pathname === "/admin/import-json") {
         try {
           const form = await readFormBody(req);
@@ -429,19 +457,58 @@ export function startAdminAndHealthServer(): void {
 
           let rawItems: JsonItemInput[] = [];
           let extraRecipes: JsonRecipeInput[] = [];
+          let rawWeathers: JsonWeatherInput[] = [];
+          let rawMutations: JsonMutationInput[] = [];
+          let rawWeatherMutations: JsonWeatherMutationInput[] = [];
 
           if (Array.isArray(parsed)) {
-            rawItems = parsed as JsonItemInput[];
+            for (const entry of parsed) {
+              if (!entry || typeof entry !== "object") continue;
+              const rec = entry as Record<string, unknown>;
+              if ("weather_code" in rec && "mutation_code" in rec) {
+                rawWeatherMutations.push(rec as JsonWeatherMutationInput);
+              } else if (
+                "tick_interval_seconds" in rec ||
+                "random_plot_count" in rec ||
+                "user_trigger_chance" in rec
+              ) {
+                rawWeathers.push(rec as JsonWeatherInput);
+              } else if ("price_bonus_mult" in rec || "max_per_crop" in rec) {
+                rawMutations.push(rec as JsonMutationInput);
+              } else {
+                rawItems.push(rec as JsonItemInput);
+              }
+            }
           } else if (parsed && typeof parsed === "object") {
-            const obj = parsed as { items?: unknown; recipes?: unknown };
+            const obj = parsed as {
+              items?: unknown;
+              recipes?: unknown;
+              weathers?: unknown;
+              mutations?: unknown;
+              weather_mutations?: unknown;
+            };
             if (Array.isArray(obj.items)) rawItems = obj.items as JsonItemInput[];
-            if (Array.isArray(obj.recipes)) extraRecipes = obj.recipes as JsonRecipeInput[];
+            if (Array.isArray(obj.recipes))
+              extraRecipes = obj.recipes as JsonRecipeInput[];
+            if (Array.isArray(obj.weathers))
+              rawWeathers = obj.weathers as JsonWeatherInput[];
+            if (Array.isArray(obj.mutations))
+              rawMutations = obj.mutations as JsonMutationInput[];
+            if (Array.isArray(obj.weather_mutations))
+              rawWeatherMutations =
+                obj.weather_mutations as JsonWeatherMutationInput[];
           }
 
-          if (rawItems.length === 0 && extraRecipes.length === 0) {
+          if (
+            rawItems.length === 0 &&
+            extraRecipes.length === 0 &&
+            rawWeathers.length === 0 &&
+            rawMutations.length === 0 &&
+            rawWeatherMutations.length === 0
+          ) {
             res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
             res.end(
-              "<h3>JSON phải là mảng vật phẩm [...] hoặc object { items: [...], recipes: [...] }. <a href='javascript:history.back()'>Quay lại</a></h3>"
+              "<h3>JSON không có dữ liệu hợp lệ (hỗ trợ mảng [...] hoặc object { items, recipes, weathers, mutations, weather_mutations }). <a href='javascript:history.back()'>Quay lại</a></h3>"
             );
             return;
           }
@@ -449,6 +516,17 @@ export function startAdminAndHealthServer(): void {
           const nowIso = new Date().toISOString();
           const itemsToUpsert: Array<Record<string, unknown>> = [];
           const recipesToUpsert: Array<Record<string, unknown>> = [];
+          const weathersToUpsert: Array<Record<string, unknown>> = [];
+          const mutationsToUpsert: Array<Record<string, unknown>> = [];
+          const weatherMutationsMap = new Map<
+            string,
+            {
+              weather_code: string;
+              mutation_code: string;
+              weight: number;
+              is_active: boolean;
+            }
+          >();
 
           for (let idx = 0; idx < rawItems.length; idx++) {
             const entry = rawItems[idx];
@@ -463,7 +541,7 @@ export function startAdminAndHealthServer(): void {
             if (!code || !name) {
               res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
               res.end(
-                `<h3>Phần tử thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
+                `<h3>Item thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
               );
               return;
             }
@@ -484,11 +562,15 @@ export function startAdminAndHealthServer(): void {
             const buyRaw = Number(
               entry.buy_price ?? entry.base_buy_price ?? entry.base_price ?? 0
             );
-            const buyPrice = Number.isNaN(buyRaw) ? 0 : Math.max(0, Math.floor(buyRaw));
+            const buyPrice = Number.isNaN(buyRaw)
+              ? 0
+              : Math.max(0, Math.floor(buyRaw));
 
             const hasExplicitSell =
               entry.sell_price !== undefined || entry.base_sell_price !== undefined;
-            const sellRaw = Number(entry.sell_price ?? entry.base_sell_price ?? 0);
+            const sellRaw = Number(
+              entry.sell_price ?? entry.base_sell_price ?? 0
+            );
             const sellPrice = hasExplicitSell
               ? Number.isNaN(sellRaw)
                 ? 0
@@ -529,7 +611,9 @@ export function startAdminAndHealthServer(): void {
 
             if (entry.recipe && typeof entry.recipe === "object") {
               const r = entry.recipe;
-              const harvestCode = String(r.harvest_code ?? r.harvest_item_code ?? "")
+              const harvestCode = String(
+                r.harvest_code ?? r.harvest_item_code ?? ""
+              )
                 .trim()
                 .toLowerCase();
               if (harvestCode) {
@@ -557,7 +641,9 @@ export function startAdminAndHealthServer(): void {
             const seedCode = String(r.seed_code ?? r.seed_item_code ?? "")
               .trim()
               .toLowerCase();
-            const harvestCode = String(r.harvest_code ?? r.harvest_item_code ?? "")
+            const harvestCode = String(
+              r.harvest_code ?? r.harvest_item_code ?? ""
+            )
               .trim()
               .toLowerCase();
             if (!seedCode || !harvestCode) continue;
@@ -567,9 +653,106 @@ export function startAdminAndHealthServer(): void {
             recipesToUpsert.push({
               seed_item_code: seedCode,
               harvest_item_code: harvestCode,
-              harvest_quantity: Math.max(1, Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)),
-              grow_seconds: Math.max(5, Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)),
+              harvest_quantity: Math.max(
+                1,
+                Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
+              ),
+              grow_seconds: Math.max(
+                5,
+                Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
+              ),
               updated_at: nowIso,
+            });
+          }
+
+          for (let idx = 0; idx < rawWeathers.length; idx++) {
+            const w = rawWeathers[idx];
+            if (!w || typeof w !== "object") continue;
+            const code = String(w.code ?? "").trim().toLowerCase();
+            const name = String(w.name ?? "").trim();
+            if (!code || !name) {
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Thời tiết thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
+              );
+              return;
+            }
+
+            weathersToUpsert.push({
+              code,
+              name,
+              icon: String(w.icon ?? "🌤️").trim() || "🌤️",
+              description: String(w.description ?? "").trim(),
+              duration_seconds: Math.max(
+                10,
+                Number.parseInt(String(w.duration_seconds ?? 300), 10) || 300
+              ),
+              tick_interval_seconds: Math.max(
+                5,
+                Number.parseInt(String(w.tick_interval_seconds ?? 30), 10) || 30
+              ),
+              user_trigger_chance: Math.min(
+                1,
+                Math.max(
+                  0,
+                  Number.parseFloat(String(w.user_trigger_chance ?? 0.3)) || 0
+                )
+              ),
+              random_plot_count: Math.max(
+                0,
+                Number.parseInt(String(w.random_plot_count ?? 1), 10) || 0
+              ),
+              weight: Math.max(
+                0,
+                Number.parseInt(String(w.weight ?? 10), 10) || 0
+              ),
+            });
+          }
+
+          for (let idx = 0; idx < rawMutations.length; idx++) {
+            const m = rawMutations[idx];
+            if (!m || typeof m !== "object") continue;
+            const code = String(m.code ?? "").trim().toLowerCase();
+            const name = String(m.name ?? "").trim();
+            if (!code || !name) {
+              res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Đột biến thứ ${idx + 1} thiếu 'code' hoặc 'name'. <a href='javascript:history.back()'>Quay lại</a></h3>`
+              );
+              return;
+            }
+
+            mutationsToUpsert.push({
+              code,
+              name,
+              icon: String(m.icon ?? "✨").trim() || "✨",
+              description: String(m.description ?? "").trim(),
+              price_bonus_mult: Math.max(
+                0,
+                Number.parseFloat(String(m.price_bonus_mult ?? 0.5)) || 0
+              ),
+              max_per_crop: Math.max(
+                1,
+                Number.parseInt(String(m.max_per_crop ?? 1), 10) || 1
+              ),
+            });
+          }
+
+          for (const wm of rawWeatherMutations) {
+            if (!wm || typeof wm !== "object") continue;
+            const wCode = String(wm.weather_code ?? "").trim().toLowerCase();
+            const mCode = String(wm.mutation_code ?? "").trim().toLowerCase();
+            if (!wCode || !mCode) continue;
+
+            weatherMutationsMap.set(`${wCode}::${mCode}`, {
+              weather_code: wCode,
+              mutation_code: mCode,
+              weight: Math.max(
+                0,
+                Number.parseInt(String(wm.weight ?? 10), 10) || 0
+              ),
+              is_active:
+                wm.is_active === undefined ? true : Boolean(wm.is_active),
             });
           }
 
@@ -601,9 +784,52 @@ export function startAdminAndHealthServer(): void {
             }
           }
 
-          await getActiveItems(true);
+          if (weathersToUpsert.length > 0) {
+            const { error: wErr } = await supabase
+              .from("discord_weathers")
+              .upsert(weathersToUpsert, { onConflict: "code" });
 
-          const summary = `Đã nhập ${itemsToUpsert.length} vật phẩm và ${recipesToUpsert.length} công thức trồng!`;
+            if (wErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi lưu danh sách thời tiết: ${escapeHtml(wErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          if (mutationsToUpsert.length > 0) {
+            const { error: mErr } = await supabase
+              .from("discord_mutations")
+              .upsert(mutationsToUpsert, { onConflict: "code" });
+
+            if (mErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi lưu danh sách đột biến: ${escapeHtml(mErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          const wmToUpsert = Array.from(weatherMutationsMap.values());
+          if (wmToUpsert.length > 0) {
+            const { error: wmErr } = await supabase
+              .from("discord_weather_mutations")
+              .upsert(wmToUpsert, { onConflict: "weather_code,mutation_code" });
+
+            if (wmErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi lưu liên kết thời tiết - đột biến: ${escapeHtml(wmErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          await Promise.all([getActiveItems(true), getMutationMap(true)]);
+
+          const summary = `Đã nhập ${itemsToUpsert.length} vật phẩm, ${recipesToUpsert.length} công thức, ${weathersToUpsert.length} thời tiết, ${mutationsToUpsert.length} đột biến và ${wmToUpsert.length} liên kết!`;
           res.writeHead(302, {
             Location: `/admin?pw=${encodeURIComponent(password)}&tab=import&saved=1&msg=${encodeURIComponent(summary)}`,
           });
@@ -662,7 +888,6 @@ export function startAdminAndHealthServer(): void {
 
           const nowIso = new Date().toISOString();
 
-          // Tự động tạo/cập nhật item túi hạt trong discord_items
           const { error: itemErr } = await supabase
             .from("discord_items")
             .upsert(
@@ -985,7 +1210,9 @@ export function startAdminAndHealthServer(): void {
               .in("id", deletedIds);
             if (delErr) {
               res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-              res.end(`<h3>Lỗi xóa vật phẩm khỏi túi: ${escapeHtml(delErr.message)}</h3>`);
+              res.end(
+                `<h3>Lỗi xóa vật phẩm khỏi túi: ${escapeHtml(delErr.message)}</h3>`
+              );
               return;
             }
           }
@@ -996,8 +1223,14 @@ export function startAdminAndHealthServer(): void {
             const payload = {
               pack_item_code: packItemCode,
               reward_item_code: rewardCode,
-              quantity: Math.max(1, Number.parseInt(String(r.quantity ?? 1), 10) || 1),
-              weight: Math.max(0.01, Number.parseFloat(String(r.weight ?? 10)) || 10),
+              quantity: Math.max(
+                1,
+                Number.parseInt(String(r.quantity ?? 1), 10) || 1
+              ),
+              weight: Math.max(
+                0.01,
+                Number.parseFloat(String(r.weight ?? 10)) || 10
+              ),
               is_featured: Boolean(r.is_featured),
               is_active: Boolean(r.is_active),
             };
@@ -1009,8 +1242,12 @@ export function startAdminAndHealthServer(): void {
                 .eq("id", rowId)
                 .eq("pack_item_code", packItemCode);
               if (updErr) {
-                res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-                res.end(`<h3>Lỗi cập nhật vật phẩm trong túi: ${escapeHtml(updErr.message)}</h3>`);
+                res.writeHead(500, {
+                  "Content-Type": "text/html; charset=utf-8",
+                });
+                res.end(
+                  `<h3>Lỗi cập nhật vật phẩm trong túi: ${escapeHtml(updErr.message)}</h3>`
+                );
                 return;
               }
             } else {
@@ -1018,8 +1255,12 @@ export function startAdminAndHealthServer(): void {
                 .from("discord_gacha_pack_items")
                 .insert(payload);
               if (insErr) {
-                res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-                res.end(`<h3>Lỗi thêm vật phẩm vào túi: ${escapeHtml(insErr.message)}</h3>`);
+                res.writeHead(500, {
+                  "Content-Type": "text/html; charset=utf-8",
+                });
+                res.end(
+                  `<h3>Lỗi thêm vật phẩm vào túi: ${escapeHtml(insErr.message)}</h3>`
+                );
                 return;
               }
             }
@@ -1066,7 +1307,10 @@ export function startAdminAndHealthServer(): void {
           );
           const userTriggerChance = Math.min(
             1,
-            Math.max(0, Number.parseFloat(form.get("user_trigger_chance") ?? "0") || 0)
+            Math.max(
+              0,
+              Number.parseFloat(form.get("user_trigger_chance") ?? "0") || 0
+            )
           );
           const randomPlotCount = Math.max(
             0,
@@ -1111,7 +1355,6 @@ export function startAdminAndHealthServer(): void {
             is_active: boolean;
           }>;
 
-          // Đồng bộ lại bảng discord_weather_mutations cho thời tiết này
           const { error: delErr } = await supabase
             .from("discord_weather_mutations")
             .delete()
@@ -1119,13 +1362,20 @@ export function startAdminAndHealthServer(): void {
 
           if (delErr) {
             res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(`<h3>Lỗi đồng bộ đột biến của thời tiết: ${escapeHtml(delErr.message)}</h3>`);
+            res.end(
+              `<h3>Lỗi đồng bộ đột biến của thời tiết: ${escapeHtml(delErr.message)}</h3>`
+            );
             return;
           }
 
           const deduped = new Map<
             string,
-            { weather_code: string; mutation_code: string; weight: number; is_active: boolean }
+            {
+              weather_code: string;
+              mutation_code: string;
+              weight: number;
+              is_active: boolean;
+            }
           >();
           for (const r of rows) {
             const mutCode = String(r.mutation_code ?? "").trim();
@@ -1133,7 +1383,10 @@ export function startAdminAndHealthServer(): void {
             deduped.set(mutCode, {
               weather_code: code,
               mutation_code: mutCode,
-              weight: Math.max(0, Number.parseInt(String(r.weight ?? 10), 10) || 0),
+              weight: Math.max(
+                0,
+                Number.parseInt(String(r.weight ?? 10), 10) || 0
+              ),
               is_active: Boolean(r.is_active),
             });
           }
@@ -1144,7 +1397,9 @@ export function startAdminAndHealthServer(): void {
               .insert(Array.from(deduped.values()));
             if (insErr) {
               res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-              res.end(`<h3>Lỗi lưu đột biến của thời tiết: ${escapeHtml(insErr.message)}</h3>`);
+              res.end(
+                `<h3>Lỗi lưu đột biến của thời tiết: ${escapeHtml(insErr.message)}</h3>`
+              );
               return;
             }
           }
@@ -1227,9 +1482,7 @@ export function startAdminAndHealthServer(): void {
 
           if (error) {
             res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(
-              `<h3>Lỗi lưu thời tiết: ${escapeHtml(error.message)}</h3>`
-            );
+            res.end(`<h3>Lỗi lưu thời tiết: ${escapeHtml(error.message)}</h3>`);
             return;
           }
 
@@ -1335,9 +1588,7 @@ export function startAdminAndHealthServer(): void {
 
           if (error) {
             res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
-            res.end(
-              `<h3>Lỗi lưu đột biến: ${escapeHtml(error.message)}</h3>`
-            );
+            res.end(`<h3>Lỗi lưu đột biến: ${escapeHtml(error.message)}</h3>`);
             return;
           }
 
@@ -1574,13 +1825,6 @@ export function startAdminAndHealthServer(): void {
           )
           .join("");
 
-        const packOptionsHtml = gachaPacks
-          .map((p) => {
-            const pName = itemNameMap.get(p.pack_item_code) ?? p.pack_item_code;
-            return `<option value="${escapeHtml(p.pack_item_code)}">${escapeHtml(pName)} (${escapeHtml(p.pack_item_code)})</option>`;
-          })
-          .join("");
-
         const rowsHtml = items
           .map((item) => {
             const pct = (Number(item.drop_rate ?? 0) * 100)
@@ -1684,7 +1928,6 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
-        // Bảng danh sách các loại Túi Hạt Gacha
         const packRowsHtml = gachaPacks
           .map((p) => {
             const def = itemMap.get(p.pack_item_code);
@@ -1720,58 +1963,15 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
-        // Tính tổng trọng số theo từng túi để hiển thị % chính xác
         const weightByPack = new Map<string, number>();
         for (const entry of gachaPackItems) {
           if (!entry.is_active) continue;
           weightByPack.set(
             entry.pack_item_code,
-            (weightByPack.get(entry.pack_item_code) ?? 0) + Number(entry.weight ?? 0)
+            (weightByPack.get(entry.pack_item_code) ?? 0) +
+              Number(entry.weight ?? 0)
           );
         }
-
-        const packItemRowsHtml = gachaPackItems
-          .map((entry) => {
-            const packLabel =
-              itemNameMap.get(entry.pack_item_code) ?? entry.pack_item_code;
-            const rewardLabel = itemNameMap.get(entry.reward_item_code)
-              ? `${itemNameMap.get(entry.reward_item_code)} (${entry.reward_item_code})`
-              : entry.reward_item_code;
-            const totalW = weightByPack.get(entry.pack_item_code) ?? 0;
-            const w = Number(entry.weight ?? 0);
-            const pct =
-              entry.is_active && totalW > 0
-                ? ((w / totalW) * 100).toFixed(2).replace(/\.00$/, "") + "%"
-                : "0% (Đang tắt)";
-
-            return [
-              "<tr>",
-              `  <td><strong>${escapeHtml(packLabel)}</strong></td>`,
-              `  <td>${escapeHtml(rewardLabel)}${entry.is_featured ? " 🌟" : ""}</td>`,
-              `  <td>x${entry.quantity}</td>`,
-              `  <td>${w}</td>`,
-              `  <td><strong>${pct}</strong></td>`,
-              `  <td>${entry.is_featured ? "Cực hiếm (Pity)" : "Thường"}</td>`,
-              '  <td style="white-space:nowrap">',
-              '    <button type="button" class="btn-edit"',
-              `      data-id="${escapeHtml(entry.id)}"`,
-              `      data-pack="${escapeHtml(entry.pack_item_code)}"`,
-              `      data-reward="${escapeHtml(entry.reward_item_code)}"`,
-              `      data-qty="${entry.quantity}"`,
-              `      data-weight="${w}"`,
-              `      data-featured="${entry.is_featured ? "1" : "0"}"`,
-              `      data-active="${entry.is_active ? "1" : "0"}"`,
-              '      onclick="editPackReward(this)">Sửa</button>',
-              '    <form method="POST" action="/admin/delete-gacha-pack-item" style="display:inline;margin-left:6px" onsubmit="return confirm(\'Xóa phần thưởng này khỏi túi?\')">',
-              `      <input type="hidden" name="password" value="${escapeHtml(pw)}" />`,
-              `      <input type="hidden" name="entry_id" value="${escapeHtml(entry.id)}" />`,
-              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
-              "    </form>",
-              "  </td>",
-              "</tr>",
-            ].join("\n");
-          })
-          .join("\n");
 
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
         const pwAttr = escapeHtml(pw);
@@ -1846,8 +2046,6 @@ export function startAdminAndHealthServer(): void {
           .join("\n");
 
         const weatherMap = new Map(weathers.map((w) => [String(w.code), w]));
-        const mutMap = new Map(mutationsList.map((m) => [String(m.code), m]));
-
         const curWeatherCode = String(
           weatherStateData?.current_weather_code ?? ""
         );
@@ -1870,34 +2068,11 @@ export function startAdminAndHealthServer(): void {
           )
           .join("");
 
-        const weatherRowsHtml = weathers
-          .map((w) => {
-            const chancePct = Math.round(Number(w.user_trigger_chance ?? 0) * 100);
-            const isCurrent = String(w.code) === curWeatherCode;
-            return [
-              "<tr>",
-              `  <td><strong>${escapeHtml(String(w.icon ?? "🌤️"))} ${escapeHtml(String(w.name))}</strong>${isCurrent ? ' <span class="badge-on">Đang chạy</span>' : ""}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(String(w.code))}</code></td>`,
-              `  <td>${Number(w.duration_seconds ?? 300)}s</td>`,
-              `  <td>${Number(w.tick_interval_seconds ?? 30)}s</td>`,
-              `  <td>${Number(w.user_trigger_chance ?? 0)} (${chancePct}%)</td>`,
-              `  <td>${Number(w.random_plot_count ?? 1)} ô</td>`,
-              `  <td>${Number(w.weight ?? 0)}</td>`,
-              "  <td>",
-              `    <button type="button" class="btn-edit" data-code="${escapeHtml(String(w.code))}" data-name="${escapeHtml(String(w.name))}" data-icon="${escapeHtml(String(w.icon ?? "🌤️"))}" data-desc="${escapeHtml(String(w.description ?? ""))}" data-duration="${Number(w.duration_seconds ?? 300)}" data-tick="${Number(w.tick_interval_seconds ?? 30)}" data-chance="${Number(w.user_trigger_chance ?? 0)}" data-plots="${Number(w.random_plot_count ?? 1)}" data-weight="${Number(w.weight ?? 10)}" onclick="editWeather(this)">Sửa</button>`,
-              '    <form method="POST" action="/admin/force-weather" style="display:inline;margin-left:4px">',
-              `      <input type="hidden" name="password" value="${pwAttr}" />`,
-              `      <input type="hidden" name="weather_code" value="${escapeHtml(String(w.code))}" />`,
-              '      <button type="submit" style="background:#0284c7;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Ép bật</button>',
-              "    </form>",
-              "  </td>",
-              "</tr>",
-            ].join("\n");
-          })
-          .join("\n");
-
         const mutationRowsHtml = mutationsList
           .map((m) => {
-            const bonusPct = Math.round(Number(m.price_bonus_mult ?? 0) * 100);
+            const bonusPct = Math.round(
+              Number(m.price_bonus_mult ?? 0) * 100
+            );
             return [
               "<tr>",
               `  <td><strong>${escapeHtml(String(m.icon ?? "✨"))} ${escapeHtml(String(m.name))}</strong><br><code style="color:#94a3b8;font-size:12px">${escapeHtml(String(m.code))}</code></td>`,
@@ -1941,7 +2116,9 @@ export function startAdminAndHealthServer(): void {
           .map((w) => {
             const wCode = String(w.code);
             const isCurrent = wCode === curWeatherCode;
-            const chancePct = Math.round(Number(w.user_trigger_chance ?? 0) * 100);
+            const chancePct = Math.round(
+              Number(w.user_trigger_chance ?? 0) * 100
+            );
             const wmList = wmByWeather.get(wCode) ?? [];
             const totalW = weatherWeightTotals.get(wCode) ?? 0;
 
@@ -2007,78 +2184,77 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
-        const weatherMutationRowsHtml = weatherMutations
-          .map((wm) => {
-            const wCode = String(wm.weather_code);
-            const mCode = String(wm.mutation_code);
-            const wDef = weatherMap.get(wCode);
-            const mDef = mutMap.get(mCode);
-            const active = wm.is_active !== false;
-            const totalW = weatherWeightTotals.get(wCode) ?? 0;
-            const pct =
-              active && totalW > 0
-                ? ((Number(wm.weight ?? 0) / totalW) * 100)
-                    .toFixed(1)
-                    .replace(/\.0$/, "")
-                : "0";
-            return [
-              "<tr>",
-              `  <td>${wDef ? `${escapeHtml(String(wDef.icon ?? "🌤️"))} <strong>${escapeHtml(String(wDef.name))}</strong>` : escapeHtml(wCode)}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(wCode)}</code></td>`,
-              `  <td>${mDef ? `${escapeHtml(String(mDef.icon ?? "✨"))} <strong>${escapeHtml(String(mDef.name))}</strong>` : escapeHtml(mCode)}<br><code style="color:#94a3b8;font-size:12px">${escapeHtml(mCode)}</code></td>`,
-              `  <td>${Number(wm.weight ?? 0)}</td>`,
-              `  <td><strong>${pct}%</strong></td>`,
-              `  <td>${active ? '<span class="badge-on">Đang bật</span>' : '<span class="badge-off">Đang tắt</span>'}</td>`,
-              "  <td>",
-              `    <button type="button" class="btn-edit" data-weather="${escapeHtml(wCode)}" data-mutation="${escapeHtml(mCode)}" data-weight="${Number(wm.weight ?? 10)}" data-active="${active ? "1" : "0"}" onclick="editWeatherMutation(this)">Sửa</button>`,
-              '    <form method="POST" action="/admin/delete-weather-mutation" style="display:inline;margin-left:4px" onsubmit="return confirm(\'Xóa dòng ghép thời tiết - đột biến này?\')">',
-              `      <input type="hidden" name="password" value="${pwAttr}" />`,
-              `      <input type="hidden" name="weather_code" value="${escapeHtml(wCode)}" />`,
-              `      <input type="hidden" name="mutation_code" value="${escapeHtml(mCode)}" />`,
-              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
-              "    </form>",
-              "  </td>",
-              "</tr>",
-            ].join("\n");
-          })
-          .join("\n");
         const noticeText = customMsg
           ? escapeHtml(customMsg)
           : "Đã lưu dữ liệu và cập nhật hệ thống thành công!";
 
         const sampleJson = JSON.stringify(
-          [
-            {
-              code: "linh_thao_hat",
-              name: "Linh Thảo Hạt",
-              rarity: "Thường",
-              drop_percent: 25,
-              base_kg: 0,
-              description: "Hạt giống linh thảo cơ bản",
-              is_active: true,
-              buy_price: 20,
-              sell_price: 10,
-              can_buy: true,
-              can_sell: false,
-              recipe: {
-                harvest_code: "linh_thao",
-                quantity: 2,
-                grow_seconds: 120,
+          {
+            items: [
+              {
+                code: "linh_thao_hat",
+                name: "Linh Thảo Hạt",
+                rarity: "Thường",
+                drop_percent: 25,
+                base_kg: 0,
+                description: "Hạt giống linh thảo cơ bản",
+                is_active: true,
+                buy_price: 20,
+                sell_price: 10,
+                can_buy: true,
+                can_sell: false,
+                recipe: {
+                  harvest_code: "linh_thao",
+                  quantity: 2,
+                  grow_seconds: 120,
+                },
               },
-            },
-            {
-              code: "linh_thao",
-              name: "Linh Thảo",
-              rarity: "Thường",
-              drop_percent: 0,
-              base_kg: 5,
-              description: "Nông sản thu hoạch từ Linh Thảo Hạt (5kg cơ bản)",
-              is_active: true,
-              buy_price: 0,
-              sell_price: 50,
-              can_buy: false,
-              can_sell: true,
-            },
-          ],
+              {
+                code: "linh_thao",
+                name: "Linh Thảo",
+                rarity: "Thường",
+                drop_percent: 0,
+                base_kg: 5,
+                description: "Nông sản thu hoạch từ Linh Thảo Hạt (5kg cơ bản)",
+                is_active: true,
+                buy_price: 0,
+                sell_price: 50,
+                can_buy: false,
+                can_sell: true,
+              },
+            ],
+            weathers: [
+              {
+                code: "mua_linh_lo",
+                name: "Mưa Linh Lộ",
+                icon: "🌧️",
+                description: "Mưa linh khí rơi xuống, tăng cơ hội đột biến.",
+                duration_seconds: 600,
+                tick_interval_seconds: 60,
+                user_trigger_chance: 0.4,
+                random_plot_count: 2,
+                weight: 30,
+              },
+            ],
+            mutations: [
+              {
+                code: "linh_lo",
+                name: "Linh Lộ",
+                icon: "💧",
+                description: "Tăng 50% giá trị bán nông sản.",
+                price_bonus_mult: 0.5,
+                max_per_crop: 1,
+              },
+            ],
+            weather_mutations: [
+              {
+                weather_code: "mua_linh_lo",
+                mutation_code: "linh_lo",
+                weight: 100,
+                is_active: true,
+              },
+            ],
+          },
           null,
           2
         );
@@ -2090,30 +2266,6 @@ export function startAdminAndHealthServer(): void {
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
-          "}",
-          "function editWeather(btn) {",
-          "  switchTab('weather');",
-          "  document.getElementById('w-code').value = btn.dataset.code || '';",
-          "  document.getElementById('w-name').value = btn.dataset.name || '';",
-          "  document.getElementById('w-icon').value = btn.dataset.icon || '🌤️';",
-          "  document.getElementById('w-desc').value = btn.dataset.desc || '';",
-          "  document.getElementById('w-duration').value = btn.dataset.duration || '300';",
-          "  document.getElementById('w-tick').value = btn.dataset.tick || '30';",
-          "  document.getElementById('w-chance').value = btn.dataset.chance || '0.3';",
-          "  document.getElementById('w-plots').value = btn.dataset.plots || '1';",
-          "  document.getElementById('w-weight').value = btn.dataset.weight || '10';",
-          "  document.getElementById('weather-form-title').textContent = 'Đang sửa thời tiết: ' + (btn.dataset.name || btn.dataset.code);",
-          "  document.getElementById('weather-form').scrollIntoView({ behavior: 'smooth' });",
-          "}",
-          "function resetWeatherForm() {",
-          "  document.getElementById('weather-form').reset();",
-          "  document.getElementById('w-icon').value = '🌤️';",
-          "  document.getElementById('w-duration').value = '300';",
-          "  document.getElementById('w-tick').value = '30';",
-          "  document.getElementById('w-chance').value = '0.3';",
-          "  document.getElementById('w-plots').value = '1';",
-          "  document.getElementById('w-weight').value = '10';",
-          "  document.getElementById('weather-form-title').textContent = 'Thêm mới hoặc Cập nhật cấu hình Thời tiết';",
           "}",
           "function editMutation(btn) {",
           "  switchTab('weather');",
@@ -2132,21 +2284,6 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('m-mult').value = '0.5';",
           "  document.getElementById('m-max').value = '1';",
           "  document.getElementById('mutation-form-title').textContent = 'Thêm mới hoặc Cập nhật Đột biến (discord_mutations)';",
-          "}",
-          "function editWeatherMutation(btn) {",
-          "  switchTab('weather');",
-          "  document.getElementById('wm-weather').value = btn.dataset.weather || '';",
-          "  document.getElementById('wm-mutation').value = btn.dataset.mutation || '';",
-          "  document.getElementById('wm-weight').value = btn.dataset.weight || '10';",
-          "  document.getElementById('wm-active').checked = btn.dataset.active === '1';",
-          "  document.getElementById('wm-form-title').textContent = 'Đang sửa ghép: ' + (btn.dataset.weather || '') + ' → ' + (btn.dataset.mutation || '');",
-          "  document.getElementById('wm-form').scrollIntoView({ behavior: 'smooth' });",
-          "}",
-          "function resetWeatherMutationForm() {",
-          "  document.getElementById('wm-form').reset();",
-          "  document.getElementById('wm-weight').value = '10';",
-          "  document.getElementById('wm-active').checked = true;",
-          "  document.getElementById('wm-form-title').textContent = 'Ghép Đột biến vào Thời tiết (discord_weather_mutations)';",
           "}",
           "function removeBatchRow(btn) {",
           "  var tr = btn.closest('tr');",
@@ -2374,7 +2511,7 @@ export function startAdminAndHealthServer(): void {
           `      <button type="button" id="btn-tab-shop" class="tab-btn ${activeTab === "shop" ? "active" : ""}" onclick="switchTab('shop')">3. Shop &amp; Biến động</button>`,
           `      <button type="button" id="btn-tab-import" class="tab-btn ${activeTab === "import" ? "active" : ""}" onclick="switchTab('import')">4. Nhập JSON</button>`,
           `      <button type="button" id="btn-tab-gacha" class="tab-btn ${activeTab === "gacha" ? "active" : ""}" onclick="switchTab('gacha')">5. Túi Hạt &amp; Mở rộng (${gachaPacks.length})</button>`,
-      `      <button type="button" id="btn-tab-weather" class="tab-btn ${activeTab === "weather" ? "active" : ""}" onclick="switchTab('weather')">6. Thời tiết &amp; Đột biến (${weathers.length})</button>`,
+          `      <button type="button" id="btn-tab-weather" class="tab-btn ${activeTab === "weather" ? "active" : ""}" onclick="switchTab('weather')">6. Thời tiết &amp; Đột biến (${weathers.length})</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -2446,10 +2583,10 @@ export function startAdminAndHealthServer(): void {
           "    </div>",
           `    <div id="panel-import" class="tab-panel ${activeTab === "import" ? "active" : ""}">`,
           '      <form class="card" method="POST" action="/admin/import-json">',
-          '        <h3 style="margin-top:0">Nhập hàng loạt Vật phẩm, Hệ số kg, Giá Shop &amp; Công thức trồng (JSON)</h3>',
-          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Thêm trường <code>"base_kg": 5</code> cho các nông sản cần tính cân nặng dao động (để <code>0</code> với hạt giống và vật phẩm thường).</p>',
+          '        <h3 style="margin-top:0">Nhập hàng loạt Vật phẩm, Công thức, Thời tiết &amp; Đột biến (JSON)</h3>',
+          '        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Hỗ trợ object <code>{ items, recipes, weathers, mutations, weather_mutations }</code> hoặc mảng <code>[...]</code>. Thêm <code>"base_kg": 5</code> cho nông sản cần cân nặng dao động (để <code>0</code> với hạt giống/vật phẩm thường).</p>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
-          '        <textarea id="json-payload" name="json_payload" rows="16" placeholder="Dán mảng JSON [...] vào đây..." required></textarea>',
+          '        <textarea id="json-payload" name="json_payload" rows="18" placeholder="Dán JSON vào đây..." required></textarea>',
           `        <textarea id="json-sample-tpl" style="display:none">${escapeHtml(sampleJson)}</textarea>`,
           "        <div>",
           '          <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Nhập dữ liệu JSON</button>',
