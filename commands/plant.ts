@@ -11,13 +11,15 @@ import { supabase } from "../supabase.js";
 export const commandInfo: CommandMeta = {
   name: "plant",
   aliases: ["farm"],
-  command: "!plant [stt | unlock | info <stt> | mutations | lock <stt>]",
+  command:
+    "!plant [stt | unlock | info <stt> | mutations [nhóm | #<stt>] | lock <stt>]",
   description:
     "Xem lưới ruộng (✅/❌/🔒/🔐), kiểm tra đột biến (!plant mutations), khóa thu hoạch (!plant lock), mở khóa ruộng hoặc gieo hạt giống.",
 };
 
 const MAX_PLOTS = 20;
 const ICONS_PER_ROW = 10;
+const MUTATIONS_PER_PAGE = 5;
 
 type PlotRow = {
   plot_index: number;
@@ -127,7 +129,9 @@ async function getUserFarmState(discordId: string): Promise<{
       .maybeSingle(),
     supabase
       .from("discord_farm_plots")
-      .select("plot_index, seed_item_code, planted_at, ready_at, mutations, is_locked")
+      .select(
+        "plot_index, seed_item_code, planted_at, ready_at, mutations, is_locked"
+      )
       .eq("discord_id", discordId)
       .order("plot_index", { ascending: true }),
   ]);
@@ -196,7 +200,7 @@ export async function execute(message: Message): Promise<void> {
         name: "Thao tác nhanh",
         value:
           "• Xem chi tiết 1 ô: `!plant info <stt>`\n" +
-          "• Xem cây có đột biến: `!plant mutations`\n" +
+          "• Xem cây có đột biến: `!plant mutations [nhóm | #<stt>]`\n" +
           "• Khóa/mở khóa thu hoạch: `!plant lock <stt>`\n" +
           "• Gieo hạt: `!plant <stt> <hạt_giống>` (vd: `!plant 1-3,5 thanh thuy hat`)\n" +
           "• Thu hoạch: `!harvest` hoặc `!harvest 1-3,5`",
@@ -209,8 +213,10 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 1B. Kiểm tra nhanh các ô ruộng đang có đột biến (!plant mutations)
-  if (/^(mutations?|dotbien|mut)$/i.test(rawArgs)) {
+  // 1B. Kiểm tra các ô ruộng đang có đột biến (!plant mutations [nhóm | #<stt> | o <stt>])
+  const mutMatch = rawArgs.match(/^(?:mutations?|dotbien|mut)(?:\s+(.+))?$/i);
+  if (mutMatch) {
+    const mutSubArg = (mutMatch[1] ?? "").trim();
     const [{ plotsMap }, mutMap] = await Promise.all([
       getUserFarmState(message.author.id),
       getMutationMap(),
@@ -231,39 +237,87 @@ export async function execute(message: Message): Promise<void> {
     }
 
     const nowMs = Date.now();
-    const lines = await Promise.all(
-      mutatedPlots.map(async (p) => {
-        const seedDef = p.seed_item_code
-          ? await getItemByCode(p.seed_item_code)
-          : null;
-        const seedName = seedDef?.name ?? p.seed_item_code ?? "Không rõ";
-        const muts = extractMutationCodes({ mutations: p.mutations });
-        const badges = formatMutationBadges(muts, mutMap);
+    const formatPlotMutLine = async (p: PlotRow): Promise<string> => {
+      const seedDef = p.seed_item_code
+        ? await getItemByCode(p.seed_item_code)
+        : null;
+      const seedName = seedDef?.name ?? p.seed_item_code ?? "Không rõ";
+      const muts = extractMutationCodes({ mutations: p.mutations });
+      const badges = formatMutationBadges(muts, mutMap);
 
-        let statusText = "⏳ Đang lớn";
-        if (p.ready_at) {
-          const readyMs = new Date(p.ready_at).getTime();
-          if (readyMs <= nowMs) {
-            statusText = "✅ Đã chín";
-          } else {
-            const readyTs = Math.floor(readyMs / 1000);
-            statusText = `⏳ Chín <t:${readyTs}:R>`;
-          }
+      let statusText = "⏳ Đang lớn";
+      if (p.ready_at) {
+        const readyMs = new Date(p.ready_at).getTime();
+        if (readyMs <= nowMs) {
+          statusText = "✅ Đã chín";
+        } else {
+          const readyTs = Math.floor(readyMs / 1000);
+          statusText = `⏳ Chín <t:${readyTs}:R>`;
         }
+      }
 
-        const lockTag = p.is_locked ? " 🔐" : "";
-        return `• **Ô #${p.plot_index}**${lockTag}: **${seedName}** (${statusText})\n  ↳ ${badges}`;
-      })
+      const lockTag = p.is_locked ? " 🔐" : "";
+      return `• **Ô #${p.plot_index}**${lockTag}: **${seedName}** (${statusText})\n  ↳ ${badges}`;
+    };
+
+    // Soi riêng 1 ô cụ thể: !plant mutations #16 hoặc !plant mutations o 16
+    const specificPlotMatch = mutSubArg.match(/^(?:#|(?:o|slot)\s*)(\d+)$/i);
+    if (specificPlotMatch) {
+      const targetIdx = Number.parseInt(specificPlotMatch[1], 10);
+      const found = mutatedPlots.find((p) => p.plot_index === targetIdx);
+      if (!found) {
+        await message.reply(
+          `Ô **#${targetIdx}** hiện không có cây đột biến nào.`
+        );
+        return;
+      }
+
+      const line = await formatPlotMutLine(found);
+      const embed = new EmbedBuilder()
+        .setColor(0xa855f7)
+        .setTitle(
+          `✨ Đột Biến Ô #${targetIdx} — ${message.member?.displayName ?? message.author.displayName}`
+        )
+        .setDescription(line)
+        .setFooter({
+          text: "Gõ !plant mutations để xem theo từng nhóm (5 ô/nhóm) hoặc !harvest <stt> để thu hoạch ô này.",
+        })
+        .setTimestamp();
+
+      await message.reply({ embeds: [embed] });
+      return;
+    }
+
+    // Xem theo nhóm (mỗi nhóm 5 ô đột biến)
+    const totalPages = Math.max(
+      1,
+      Math.ceil(mutatedPlots.length / MUTATIONS_PER_PAGE)
     );
+    let page = 1;
+    if (mutSubArg) {
+      const parsedPage = Number.parseInt(mutSubArg, 10);
+      if (Number.isNaN(parsedPage) || parsedPage < 1 || parsedPage > totalPages) {
+        await message.reply(
+          `Nhóm đột biến không hợp lệ. Hiện có **${totalPages}** nhóm (mỗi nhóm tối đa **${MUTATIONS_PER_PAGE}** ô). Dùng \`!plant mutations 1\`..` +
+            `\`${totalPages}\` hoặc \`!plant mutations #<stt>\`.`
+        );
+        return;
+      }
+      page = parsedPage;
+    }
+
+    const startIdx = (page - 1) * MUTATIONS_PER_PAGE;
+    const pagePlots = mutatedPlots.slice(startIdx, startIdx + MUTATIONS_PER_PAGE);
+    const lines = await Promise.all(pagePlots.map(formatPlotMutLine));
 
     const embed = new EmbedBuilder()
       .setColor(0xa855f7)
       .setTitle(
-        `✨ Ruộng Có Đột Biến — ${message.member?.displayName ?? message.author.displayName}`
+        `✨ Ruộng Có Đột Biến (Nhóm ${page}/${totalPages}) — ${message.member?.displayName ?? message.author.displayName}`
       )
       .setDescription(lines.join("\n"))
       .setFooter({
-        text: "Dùng !harvest <stt> để thu hoạch riêng từng ô, tránh thu hoạch nhầm ô đang giữ!",
+        text: `Tổng ${mutatedPlots.length} ô đột biến • Xem nhóm khác: !plant mutations <1-${totalPages}> • Soi 1 ô: !plant mutations #<stt>`,
       })
       .setTimestamp();
 
@@ -517,13 +571,14 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    const [seedDef, { data: recipe }] = await Promise.all([
+    const [seedDef, { data: recipe }, mutMap] = await Promise.all([
       getItemByCode(plot.seed_item_code),
       supabase
         .from("discord_crop_recipes")
         .select("harvest_item_code, harvest_quantity, grow_seconds")
         .eq("seed_item_code", plot.seed_item_code)
         .maybeSingle(),
+      getMutationMap(),
     ]);
 
     const harvestDef = recipe?.harvest_item_code
@@ -537,6 +592,7 @@ export async function execute(message: Message): Promise<void> {
     const readyMs = plot.ready_at ? new Date(plot.ready_at).getTime() : now;
     const readyUnix = Math.floor(readyMs / 1000);
     const isReady = now >= readyMs;
+    const mutCodes = extractMutationCodes({ mutations: plot.mutations });
 
     const detailEmbed = new EmbedBuilder()
       .setColor(0x22c55e)
@@ -546,111 +602,4 @@ export async function execute(message: Message): Promise<void> {
           ? "✅ **Trạng thái:** Đã trồng • 🌟 **Đã chín** (sẵn sàng thu hoạch)"
           : `✅ **Trạng thái:** Đã trồng • ⏳ Đang lớn *(còn **${formatDuration((readyMs - now) / 1000)}**)*`
       )
-      .addFields(
-        {
-          name: "Hạt giống đã gieo",
-          value: `**${seedDef?.name ?? plot.seed_item_code}**`,
-          inline: true,
-        },
-        {
-          name: "Nông sản thu hoạch",
-          value: `**x${recipe?.harvest_quantity ?? 1} ${harvestDef?.name ?? recipe?.harvest_item_code ?? "Chưa rõ"}**`,
-          inline: true,
-        },
-        {
-          name: "Thời gian gieo & chín",
-          value:
-            `• Gieo lúc: ${plantedUnix ? `<t:${plantedUnix}:T>` : "Không rõ"}\n` +
-            `• Chín lúc: <t:${readyUnix}:T> (<t:${readyUnix}:R>)`,
-          inline: false,
-        }
-      );
-
-    await message.reply({ embeds: [detailEmbed] });
-    return;
-  }
-
-  // 4. Gieo hạt giống lên 1 hoặc nhiều ô (!plant 1-3,5 thanh thuy hat)
-  const firstSpaceIdx = rawArgs.search(/\s+/);
-  if (firstSpaceIdx === -1) {
-    await message.reply(
-      "Thiếu tên hoặc mã hạt giống! Ví dụ: `!plant 1 thanh thuy hat` hoặc `!plant 1-3,5 thanh thuy hat`"
-    );
-    return;
-  }
-
-  const plotSpec = rawArgs.slice(0, firstSpaceIdx).trim();
-  const seedQuery = rawArgs.slice(firstSpaceIdx + 1).trim();
-
-  const plotIndices = parsePlotIndices(plotSpec);
-  if (!plotIndices || plotIndices.length === 0) {
-    await message.reply(
-      `Định dạng số thứ tự ô ruộng không hợp lệ (\`${plotSpec}\`). Hãy dùng dạng \`1\`, \`1-4\` hoặc \`1,3,5\`.`
-    );
-    return;
-  }
-
-  const seedDef = await findItemByCodeOrName(seedQuery);
-  if (!seedDef) {
-    await message.reply(
-      `Không tìm thấy vật phẩm hạt giống \`${seedQuery}\` trong hệ thống.`
-    );
-    return;
-  }
-
-  const { data, error } = await supabase.rpc("plant_seeds_on_plots", {
-    p_discord_id: message.author.id,
-    p_plot_indices: plotIndices,
-    p_seed_code: seedDef.code,
-  });
-
-  if (error) {
-    console.error("Lỗi gọi RPC plant_seeds_on_plots:", error);
-    await message.reply("Có lỗi khi gieo hạt giống, thử lại sau nhé.");
-    return;
-  }
-
-  const res = data as PlantResult | null;
-  if (!res?.ok) {
-    if (res?.reason === "not_a_seed") {
-      await message.reply(
-        `**${seedDef.name}** không phải là hạt giống có thể gieo trồng (chưa có công thức trên hệ thống).`
-      );
-      return;
-    }
-    await message.reply("Không thể gieo trồng lúc này.");
-    return;
-  }
-
-  const planted = res.planted ?? [];
-  const skipped = res.skipped ?? [];
-
-  if (planted.length === 0) {
-    await message.reply(
-      `Không gieo được ô nào!\nLý do: ${skipped.join(", ")}.`
-    );
-    return;
-  }
-
-  // Reset mảng mutations trên các ô vừa trồng để cây mới không dính đột biến cũ
-  const { error: resetMutErr } = await supabase
-    .from("discord_farm_plots")
-    .update({ mutations: [] })
-    .eq("discord_id", message.author.id)
-    .in("plot_index", planted);
-
-  if (resetMutErr) {
-    console.error("Lỗi reset mutations khi gieo hạt:", resetMutErr);
-  }
-
-  const lines = [
-    `🌱 Đã gieo **x${planted.length} ${seedDef.name}** vào các ô: **${planted.map((n) => `#${n}`).join(", ")}**!`,
-    `⏳ Thời gian sinh trưởng: **${formatDuration(res.grow_seconds ?? 120)}** | Hạt giống còn lại: **x${res.remaining_seeds ?? 0}**.`,
-  ];
-
-  if (skipped.length > 0) {
-    lines.push(`⚠️ Các ô bỏ qua: ${skipped.join(", ")}.`);
-  }
-
-  await message.reply(lines.join("\n"));
-}
+ 
