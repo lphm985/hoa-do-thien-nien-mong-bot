@@ -15,6 +15,9 @@ export const commandInfo: CommandMeta = {
     "Thu hoạch nông sản trên các ô ruộng đã chín (vd: !harvest hoặc !harvest 1-3,5).",
 };
 
+const MAX_CHUNK_LENGTH = 3500;
+const MAX_ITEMS_PER_MSG = 5;
+
 type CropHarvestEntry = {
   item_code: string;
   weight_kg: number;
@@ -57,6 +60,71 @@ function parsePlotIndices(spec: string): number[] | null {
     }
   }
   return Array.from(result).sort((a, b) => a - b);
+}
+
+async function sendChunkedHarvest(
+  message: Message,
+  header: string,
+  itemLines: string[],
+  footer = ""
+): Promise<void> {
+  const chunks: string[] = [];
+  let currentLines: string[] = [];
+  let currentLength = header.length;
+
+  for (const line of itemLines) {
+    const isFirstChunk = chunks.length === 0;
+    const baseLength = isFirstChunk ? header.length : 0;
+
+    if (
+      currentLines.length >= MAX_ITEMS_PER_MSG ||
+      baseLength + currentLength + line.length + 1 > MAX_CHUNK_LENGTH
+    ) {
+      if (currentLines.length > 0) {
+        chunks.push(
+          isFirstChunk
+            ? `${header}\n${currentLines.join("\n")}`
+            : currentLines.join("\n")
+        );
+        currentLines = [];
+        currentLength = 0;
+      }
+    }
+
+    currentLines.push(line);
+    currentLength += line.length + 1;
+  }
+
+  if (currentLines.length > 0) {
+    const isFirstChunk = chunks.length === 0;
+    chunks.push(
+      isFirstChunk
+        ? `${header}\n${currentLines.join("\n")}`
+        : currentLines.join("\n")
+    );
+  }
+
+  if (chunks.length === 0) {
+    chunks.push(header);
+  }
+
+  // Gắn footer (thông báo các ô bị khóa) vào cuối tin nhắn cuối cùng
+  if (footer) {
+    const lastIdx = chunks.length - 1;
+    if (chunks[lastIdx].length + footer.length <= 3950) {
+      chunks[lastIdx] += footer;
+    } else {
+      chunks.push(footer.trimStart());
+    }
+  }
+
+  for (let i = 0; i < chunks.length; i++) {
+    if (i === 0) {
+      await message.reply(chunks[i]);
+    } else if ("send" in message.channel) {
+      await message.channel.send(chunks[i]);
+    }
+  }
 }
 
 export async function execute(message: Message): Promise<void> {
@@ -220,7 +288,8 @@ export async function execute(message: Message): Promise<void> {
     const bigTag = Number(ratio) >= 1.5 ? " 🔥" : "";
     const idTag = crop.display_id ? ` • \`#${crop.display_id}\`` : "";
     const muts = cropMutationsByIndex.get(i) ?? [];
-    const mutTag = muts.length > 0 ? ` • ${formatMutationBadges(muts, mutMap)}` : "";
+    const mutTag =
+      muts.length > 0 ? ` • ${formatMutationBadges(muts, mutMap)}` : "";
     rewardLines.push(
       `• \`${crop.weight_kg}kg\` ${formatted} *(${ratio}x)*${bigTag}${mutTag}${idTag}`
     );
@@ -236,6 +305,11 @@ export async function execute(message: Message): Promise<void> {
     rewardLines.push(`• \`x${qty}\` ${formatted}`);
   }
 
+  const header =
+    `🌾 Thu hoạch thành công các ô: **${harvestedPlots
+      .map((n) => `#${n}`)
+      .join(", ")}**!\n` + `Nông sản nhận được vào kho:`;
+
   const lockedNote =
     lockedPlots.length > 0
       ? `\n🔐 Đã bỏ qua các ô đang khóa: **${lockedPlots
@@ -244,8 +318,5 @@ export async function execute(message: Message): Promise<void> {
           .join(", ")}**.`
       : "";
 
-  await message.reply(
-    `🌾 Thu hoạch thành công các ô: **${harvestedPlots.map((n) => `#${n}`).join(", ")}**!\n` +
-      `Nông sản nhận được vào kho:\n${rewardLines.join("\n")}${lockedNote}`
-  );
+  await sendChunkedHarvest(message, header, rewardLines, lockedNote);
 }
