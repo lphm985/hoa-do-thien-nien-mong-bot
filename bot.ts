@@ -5,6 +5,16 @@ import { startAdminAndHealthServer } from "./adminServer.js";
 import { startWeatherLoop } from "./mutations.js";
 
 const PREFIX = "!";
+const LOGIN_TIMEOUT_MS = 45_000;
+const OFFLINE_RECOVERY_MS = 90_000;
+
+process.on("uncaughtException", (err) => {
+  console.error("[Uncaught Exception]:", err);
+});
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[Unhandled Rejection]:", reason);
+});
 
 const client = new Client({
   intents: [
@@ -14,25 +24,41 @@ const client = new Client({
   ],
 });
 
+let hasEverBeenReady = false;
+let offlineSinceMs: number | null = null;
+let isRecovering = false;
+
 client.on(Events.Error, (err) => {
   console.error("[Discord Client Error]:", err);
 });
 
+client.on(Events.ShardReady, (shardId) => {
+  offlineSinceMs = null;
+  console.log(`[Shard ${shardId}] Đã sẵn sàng trên Discord Gateway`);
+});
+
 client.on(Events.ShardDisconnect, (event, shardId) => {
+  if (offlineSinceMs === null) offlineSinceMs = Date.now();
   console.warn(`[Shard ${shardId}] Ngắt kết nối Discord (code=${event.code})`);
 });
 
 client.on(Events.ShardReconnecting, (shardId) => {
+  if (offlineSinceMs === null) offlineSinceMs = Date.now();
   console.log(`[Shard ${shardId}] Đang kết nối lại Discord...`);
 });
 
 client.on(Events.ShardResume, (shardId, replayedEvents) => {
+  offlineSinceMs = null;
   console.log(
     `[Shard ${shardId}] Đã khôi phục kết nối Discord (replayed=${replayedEvents})`
   );
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
+  hasEverBeenReady = true;
+  offlineSinceMs = null;
+  isRecovering = false;
+
   const cmds = await getAllCommands(true);
   startWeatherLoop();
   console.log(
@@ -48,7 +74,6 @@ client.on(Events.MessageCreate, async (message) => {
   const trimmed = message.content.trim();
   if (!trimmed.startsWith(PREFIX)) return;
 
-  // Lấy từ khóa đầu tiên sau dấu "!" (vd: "!pray @ten" -> "pray")
   const firstToken = trimmed.slice(PREFIX.length).split(/\s+/)[0]?.toLowerCase();
   if (!firstToken) return;
 
@@ -93,12 +118,68 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
-if (!process.env.DISCORD_TOKEN) {
-  console.error("Thiếu biến môi trường DISCORD_TOKEN!");
+async function loginDiscord(): Promise<void> {
+  if (!process.env.DISCORD_TOKEN) {
+    console.error("Thiếu biến môi trường DISCORD_TOKEN!");
+    return;
+  }
+
+  try {
+    await client.login(process.env.DISCORD_TOKEN);
+  } catch (err) {
+    console.error("Lỗi đăng nhập Discord:", err);
+  }
 }
 
-void client.login(process.env.DISCORD_TOKEN).catch((err) => {
-  console.error("Lỗi đăng nhập Discord:", err);
-});
-
+const startedAtMs = Date.now();
+void loginDiscord();
 startAdminAndHealthServer();
+
+setInterval(() => {
+  if (client.isReady()) {
+    offlineSinceMs = null;
+    return;
+  }
+
+  const now = Date.now();
+
+  // Nếu khởi động ban đầu bị treo login quá lâu -> thoát để Render restart sạch
+  if (!hasEverBeenReady && now - startedAtMs > LOGIN_TIMEOUT_MS) {
+    console.error(
+      `[Watchdog] Quá ${LOGIN_TIMEOUT_MS / 1000}s vẫn chưa đăng nhập Discord thành công, khởi động lại process...`
+    );
+    process.exit(1);
+  }
+
+  if (offlineSinceMs === null) {
+    offlineSinceMs = now;
+    return;
+  }
+
+  if (now - offlineSinceMs >= OFFLINE_RECOVERY_MS && !isRecovering) {
+    isRecovering = true;
+    console.warn(
+      `[Watchdog] Bot mất kết nối Discord hơn ${OFFLINE_RECOVERY_MS / 1000}s, thử đăng nhập lại...`
+    );
+
+    void (async () => {
+      try {
+        client.destroy();
+      } catch {
+        // bỏ qua lỗi khi destroy client cũ
+      }
+
+      await loginDiscord();
+
+      // Đợi thêm 20s để kiểm tra có lên Ready lại không
+      await new Promise((resolve) => setTimeout(resolve, 20_000));
+      if (!client.isReady()) {
+        console.error(
+          "[Watchdog] Đăng nhập lại vẫn không lên Ready, thoát process để Render khởi động lại..."
+        );
+        process.exit(1);
+      }
+      isRecovering = false;
+    })();
+  }
+}, 45_000);
