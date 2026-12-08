@@ -182,4 +182,4 @@ setInterval(() => {
       isRecovering = false;
     })();
   }
-}, 45_000);
+}, 120_000);
