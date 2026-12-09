@@ -377,6 +377,22 @@ export async function handleWebAppRequest(
         ? resolvedDiscordId
         : `web_${crypto.randomUUID().replaceAll("-", "").slice(0, 14)}`;
 
+      if (resolvedDiscordId) {
+        const { data: alreadyLinked } = await supabase
+          .from("web_users")
+          .select("id")
+          .eq("player_id", resolvedDiscordId)
+          .maybeSingle();
+
+        if (alreadyLinked) {
+          sendJson(res, 409, {
+            ok: false,
+            error: "Tài khoản Discord này đã được liên kết với một tài khoản Web khác rồi.",
+          });
+          return true;
+        }
+      }
+
       const { data: created, error } = await supabase
         .from("web_users")
         .insert({
@@ -486,38 +502,12 @@ export async function handleWebAppRequest(
     return true;
   }
 
-  // 5B. Liên kết tài khoản Discord qua mã !linkweb cho user đã đăng nhập
+  // 5B. Khóa liên kết Discord sau khi tài khoản đã tạo
   if (req.method === "POST" && path === "/api/play/link-discord") {
-    try {
-      const body = await readJsonBody(req);
-      const code = String(body.code ?? "").trim();
-      const discordId = await consumeDiscordLinkCode(code);
-      if (!discordId) {
-        sendJson(res, 400, {
-          ok: false,
-          error: "Mã liên kết không hợp lệ hoặc đã hết hạn (hãy gõ !linkweb trên Discord để lấy mã mới).",
-        });
-        return true;
-      }
-
-      const { error } = await supabase
-        .from("web_users")
-        .update({ player_id: discordId })
-        .eq("id", user.id);
-
-      if (error) {
-        sendJson(res, 500, { ok: false, error: error.message });
-        return true;
-      }
-
-      sendJson(res, 200, {
-        ok: true,
-        player_id: discordId,
-        message: "Đã liên kết tài khoản Discord thành công! Toàn bộ kho đồ và ruộng đã được đồng bộ.",
-      });
-    } catch {
-      sendJson(res, 400, { ok: false, error: "Yêu cầu không hợp lệ." });
-    }
+    sendJson(res, 403, {
+      ok: false,
+      error: "Tài khoản đã tạo không thể liên kết hoặc đổi liên kết Discord mới.",
+    });
     return true;
   }
 
@@ -1412,10 +1402,7 @@ function renderPlayPage(): string {
             <div id="me-name" style="font-weight:700;font-size:15px">...</div>
             <div id="me-sub" style="font-size:12px;color:#94a3b8">...</div>
           </div>
-          <div style="display:flex;gap:6px">
-            <button type="button" class="btn-sm" style="background:#5865f2;color:#fff" onclick="openLinkModal()">🔗 Discord</button>
-            <button type="button" class="btn-sm" style="background:#334155;color:#fff" onclick="logout()">Thoát</button>
-          </div>
+          <button type="button" class="btn-sm" style="background:#334155;color:#fff" onclick="logout()">Thoát</button>
         </div>
         <div id="weather-box" class="weather-pill">🌤️ Đang tải thời tiết...</div>
       </div>
@@ -1477,21 +1464,6 @@ function renderPlayPage(): string {
         <button type="button" class="btn-sm" style="background:#334155;color:#fff" onclick="closeBagModal()">Đóng</button>
       </div>
       <div id="bag-list" class="modal-body">Đang tải túi đồ...</div>
-    </div>
-  </div>
-
-  <div id="link-modal" class="modal-bg" onclick="if(event.target===this) closeLinkModal()">
-    <div class="modal">
-      <div class="modal-head">
-        <span>🔗 Liên kết tài khoản Discord</span>
-        <button type="button" class="btn-sm" style="background:#334155;color:#fff" onclick="closeLinkModal()">Đóng</button>
-      </div>
-      <form class="modal-body" onsubmit="submitLinkDiscord(event)">
-        <div style="font-size:13px;color:#cbd5e1">Gõ lệnh <code class="inline-code">!linkweb</code> trên Discord để nhận mã 6 ký tự, sau đó nhập vào đây để đồng bộ kho đồ, ruộng và điểm.</div>
-        <input id="link-code-input" placeholder="Nhập mã 6 ký tự (vd: A1B2C3)" required />
-        <div id="link-msg" style="font-size:13px;color:#94a3b8"></div>
-        <button type="submit" class="btn btn-primary" style="margin-top:4px">Xác nhận liên kết</button>
-      </form>
     </div>
   </div>
 
@@ -1609,29 +1581,6 @@ function renderPlayPage(): string {
       }
       tick();
       weatherTimer = setInterval(tick, 1000);
-    }
-
-    function openLinkModal() {
-      document.getElementById('link-msg').textContent = '';
-      document.getElementById('link-code-input').value = '';
-      document.getElementById('link-modal').classList.add('open');
-    }
-    function closeLinkModal() {
-      document.getElementById('link-modal').classList.remove('open');
-    }
-    async function submitLinkDiscord(e) {
-      e.preventDefault();
-      var code = document.getElementById('link-code-input').value.trim();
-      var res = await fetch('/api/play/link-discord', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: code })
-      });
-      var data = await res.json();
-      document.getElementById('link-msg').textContent = data.message || data.error || '';
-      if (data.ok) {
-        setTimeout(function() { closeLinkModal(); initApp(); }, 1000);
-      }
     }
 
     function connectWs() {
