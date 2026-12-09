@@ -738,15 +738,6 @@ export async function handleWebAppRequest(
       }
 
       if (channelType === "public") {
-        if (finalContent.startsWith("!")) {
-          sendJson(res, 400, {
-            ok: false,
-            error:
-              "Sảnh Chung chỉ để chat & khoe đồ. Hãy chuyển sang 🔒 Phòng Lệnh Riêng để nhập lệnh!",
-          });
-          return true;
-        }
-
         const { data: inserted, error } = await supabase
           .from("web_messages")
           .insert({
@@ -766,9 +757,73 @@ export async function handleWebAppRequest(
           return true;
         }
 
-        const [enriched] = await enrichMessages([inserted as WebMessageRow]);
-        broadcastAll({ type: "message", message: enriched });
-        sendJson(res, 200, { ok: true, message: enriched });
+        const enrichedUser: WebMessageRow = {
+          ...(inserted as WebMessageRow),
+          sender_name: user.display_name,
+          sender_username: user.username,
+        };
+        const createdMessages: WebMessageRow[] = [enrichedUser];
+        broadcastAll({ type: "message", message: enrichedUser });
+
+        if (finalContent.startsWith("!")) {
+          const botReplies = await runWebCommand(user, finalContent);
+          for (const botRes of botReplies) {
+            const basePayload: Record<string, unknown> = {
+              channel_type: "public",
+              sender_id: user.id,
+              recipient_id: null,
+              content: botRes.content,
+              embeds_json: botRes.embeds.length > 0 ? botRes.embeds : null,
+              is_bot: true,
+            };
+
+            let { data: botMsg, error: botErr } = await supabase
+              .from("web_messages")
+              .insert(
+                botRes.components.length > 0
+                  ? { ...basePayload, components_json: botRes.components }
+                  : basePayload
+              )
+              .select("*")
+              .single();
+
+            if (botErr && botRes.components.length > 0) {
+              const retry = await supabase
+                .from("web_messages")
+                .insert(basePayload)
+                .select("*")
+                .single();
+              botMsg = retry.data;
+            }
+
+            const enrichedBot: WebMessageRow = {
+              id: botMsg
+                ? String(botMsg.id)
+                : `tmp_${Date.now()}_${Math.random()}`,
+              channel_type: "public",
+              sender_id: user.id,
+              recipient_id: null,
+              content: botRes.content,
+              embeds_json: botRes.embeds.length > 0 ? botRes.embeds : null,
+              components_json:
+                botRes.components.length > 0 ? botRes.components : null,
+              is_bot: true,
+              created_at: botMsg
+                ? String(botMsg.created_at)
+                : new Date().toISOString(),
+              sender_name: "Hoạ Đồ Bot",
+              sender_username: "bot",
+            };
+            createdMessages.push(enrichedBot);
+            broadcastAll({ type: "message", message: enrichedBot });
+          }
+        }
+
+        sendJson(res, 200, {
+          ok: true,
+          message: enrichedUser,
+          messages: createdMessages,
+        });
         return true;
       }
 
@@ -945,6 +1000,7 @@ export async function handleWebAppRequest(
         return true;
       }
 
+      let targetChannel: "public" | "private_cmd" | "dm" = "private_cmd";
       let updatedMessage: WebMessageRow | undefined;
       if (result.updated && messageId) {
         const updBase = {
@@ -973,11 +1029,15 @@ export async function handleWebAppRequest(
           updRow = retryUpd.data;
         }
 
+        if (updRow?.channel_type === "public") {
+          targetChannel = "public";
+        }
+
         updatedMessage = {
           id: messageId,
-          channel_type: "private_cmd",
+          channel_type: targetChannel,
           sender_id: user.id,
-          recipient_id: user.id,
+          recipient_id: targetChannel === "public" ? null : user.id,
           content: result.updated.content,
           embeds_json:
             result.updated.embeds.length > 0 ? result.updated.embeds : null,
@@ -992,14 +1052,26 @@ export async function handleWebAppRequest(
           sender_name: "Hoạ Đồ Bot",
           sender_username: "bot",
         };
+        if (targetChannel === "public") {
+          broadcastAll({ type: "message_update", message: updatedMessage });
+        }
+      } else if (messageId) {
+        const { data: msgMeta } = await supabase
+          .from("web_messages")
+          .select("channel_type")
+          .eq("id", messageId)
+          .maybeSingle();
+        if (msgMeta?.channel_type === "public") {
+          targetChannel = "public";
+        }
       }
 
       const newMessages: WebMessageRow[] = [];
       for (const fu of result.followUps) {
         const fuBase: Record<string, unknown> = {
-          channel_type: "private_cmd",
+          channel_type: targetChannel,
           sender_id: user.id,
-          recipient_id: user.id,
+          recipient_id: targetChannel === "public" ? null : user.id,
           content: fu.content,
           embeds_json: fu.embeds.length > 0 ? fu.embeds : null,
           is_bot: true,
@@ -1023,11 +1095,11 @@ export async function handleWebAppRequest(
           fuRow = retryFu.data;
         }
 
-        newMessages.push({
+        const fuMsg: WebMessageRow = {
           id: fuRow ? String(fuRow.id) : `tmp_fu_${Date.now()}`,
-          channel_type: "private_cmd",
+          channel_type: targetChannel,
           sender_id: user.id,
-          recipient_id: user.id,
+          recipient_id: targetChannel === "public" ? null : user.id,
           content: fu.content,
           embeds_json: fu.embeds.length > 0 ? fu.embeds : null,
           components_json: fu.components.length > 0 ? fu.components : null,
@@ -1037,7 +1109,11 @@ export async function handleWebAppRequest(
             : new Date().toISOString(),
           sender_name: "Hoạ Đồ Bot",
           sender_username: "bot",
-        });
+        };
+        newMessages.push(fuMsg);
+        if (targetChannel === "public") {
+          broadcastAll({ type: "message", message: fuMsg });
+        }
       }
 
       sendJson(res, 200, {
@@ -1496,7 +1572,7 @@ function renderPlayPage(): string {
     }
 
     function runQuick(cmd) {
-      if (activeChannel !== 'private_cmd') selectChannel('private_cmd', null);
+      if (activeChannel === 'dm') selectChannel('private_cmd', null);
       document.getElementById('msg-input').value = cmd;
       document.querySelector('.composer').dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }));
     }
@@ -1597,6 +1673,12 @@ function renderPlayPage(): string {
           if (matchPublic || matchDm) {
             appendMessage(m);
           }
+        } else if (msg.type === 'message_update') {
+          var um = msg.message;
+          if (activeChannel === 'public' && um && um.channel_type === 'public') {
+            var el = document.querySelector('.msg[data-msg-id="' + um.id + '"]');
+            if (el) el.innerHTML = renderMessageHtml(um);
+          }
         } else if (msg.type === 'friend_update' || msg.type === 'presence') {
           loadFriends();
         }
@@ -1624,10 +1706,10 @@ function renderPlayPage(): string {
         inp.placeholder = 'Nhập lệnh (vd: !pray, !plant, !harvest, !steal @ten 1)...';
       } else if (ch === 'public') {
         document.getElementById('chat-title').textContent = '🌐 Sảnh Chung';
-        document.getElementById('chat-sub').textContent = 'Trò chuyện cùng mọi người chơi & khoe vật phẩm';
+        document.getElementById('chat-sub').textContent = 'Trò chuyện, dùng lệnh (!pray, !plant, !shop...) & khoe vật phẩm cùng mọi người';
         btnShow.style.display = 'inline-block';
-        qbar.style.display = 'none';
-        inp.placeholder = 'Nhắn tin lên Sảnh Chung...';
+        qbar.style.display = 'flex';
+        inp.placeholder = 'Nhắn tin hoặc nhập lệnh (vd: !pray, !shop, !steal @ten 1)...';
       } else if (ch === 'dm' && peer) {
         document.getElementById('chat-title').textContent = '💬 ' + peer.display_name + ' (@' + peer.username + ')';
         document.getElementById('chat-sub').textContent = 'Tin nhắn riêng tư giữa hai bạn';
