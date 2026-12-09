@@ -60,6 +60,7 @@ type ActiveSession = {
   onCollect?: (interaction: unknown) => Promise<void> | void;
   onAwaitResolve?: (interaction: unknown) => void;
   onEnd?: () => Promise<void> | void;
+  setExtraSink?: (sink: ((item: CommandReplyItem) => void) | null) => void;
   timer?: ReturnType<typeof setTimeout>;
 };
 
@@ -307,23 +308,35 @@ export async function runWebCommand(
 
   const authorFake = makeFakeUser(user);
   const replies: CommandReplyItem[] = [];
+  let extraSink: ((item: CommandReplyItem) => void) | null = null;
 
   const captureReply = (payload: unknown) => {
     const sessionId = `wint_${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
     const formatted = formatPayload(payload, sessionId, nameByPlayerId);
-    const idx = replies.length;
-    replies.push(formatted);
+    const targetList = extraSink ? null : replies;
+    const idx = targetList ? targetList.length : -1;
+    if (extraSink) {
+      extraSink(formatted);
+    } else {
+      replies.push(formatted);
+    }
 
     activeSessions.set(sessionId, {
       userId: user.id,
       playerId: user.player_id,
+      setExtraSink: (sink) => {
+        extraSink = sink;
+      },
     });
     registerSessionTimer(sessionId, 180_000);
 
     return {
       edit: async (nextPayload: unknown) => {
-        replies[idx] = formatPayload(nextPayload, sessionId, nameByPlayerId);
-        return replies[idx];
+        const nextFormatted = formatPayload(nextPayload, sessionId, nameByPlayerId);
+        if (targetList && idx >= 0) {
+          targetList[idx] = nextFormatted;
+        }
+        return nextFormatted;
       },
       createMessageComponentCollector: (opts?: { time?: number }) => {
         registerSessionTimer(sessionId, opts?.time ?? 180_000);
@@ -388,6 +401,9 @@ export async function runWebCommand(
     mentions: {
       users: usersCollection,
     },
+    channel: {
+      send: async (payload: unknown) => captureReply(payload),
+    },
     reply: async (payload: unknown) => captureReply(payload),
   };
 
@@ -430,6 +446,7 @@ export async function handleWebInteraction(params: {
   const fakeUser = makeFakeUser(user);
   const fakeInteraction = {
     customId,
+    componentType: componentType === "select" ? 3 : 2,
     values: values ?? [],
     user: fakeUser,
     member: { displayName: user.display_name },
@@ -464,7 +481,12 @@ export async function handleWebInteraction(params: {
       return { ok: true, updated: updatedItem, followUps };
     }
     if (sess.onCollect) {
-      await sess.onCollect(fakeInteraction);
+      sess.setExtraSink?.((item) => followUps.push(item));
+      try {
+        await sess.onCollect(fakeInteraction);
+      } finally {
+        sess.setExtraSink?.(null);
+      }
       return { ok: true, updated: updatedItem, followUps };
     }
   }
