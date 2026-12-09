@@ -20,6 +20,7 @@ export const commandInfo: CommandMeta = {
 const MAX_PLOTS = 20;
 const ICONS_PER_ROW = 10;
 const MUTATIONS_PER_PAGE = 5;
+const DEFAULT_UNLOCKED_PLOTS = 2;
 
 type PlotRow = {
   plot_index: number;
@@ -30,7 +31,7 @@ type PlotRow = {
   is_locked?: boolean | null;
 };
 
-type UnlockResult = {
+type UnlockSingleResult = {
   ok?: boolean;
   reason?: string;
   unlocked?: number;
@@ -38,6 +39,20 @@ type UnlockResult = {
   current_points?: number;
   remaining_points?: number;
   next_plot?: number;
+};
+
+type UnlockBatchResult = {
+  ok?: boolean;
+  reason?: string;
+  unlocked?: number;
+  unlocked_plots?: number[];
+  new_total_unlocked?: number;
+  total_cost?: number;
+  current_points?: number;
+  remaining_points?: number;
+  expected_next?: number;
+  max_plots?: number;
+  target_plots?: number[];
 };
 
 type PlantResult = {
@@ -48,6 +63,25 @@ type PlantResult = {
   remaining_seeds?: number;
   grow_seconds?: number;
 };
+
+function normalizeUrl(url: string | null | undefined): string | null {
+  if (!url) return null;
+  const trimmed = url.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+      return parsed.toString();
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function getDisplayName(message: Message): string {
+  return message.member?.displayName ?? message.author.displayName;
+}
 
 function parsePlotIndices(spec: string): number[] | null {
   const cleaned = spec.replace(/\s+/g, "");
@@ -104,7 +138,7 @@ async function getPlotUnlockPreviewCost(targetPlotIndex: number): Promise<number
 
   const baseCost = Number(cfg?.plot_base_cost ?? 2000);
   const multiplier = Number(cfg?.plot_multiplier ?? 2.2);
-  const freeSlots = Number(cfg?.plot_free_slots ?? 2);
+  const freeSlots = Number(cfg?.plot_free_slots ?? DEFAULT_UNLOCKED_PLOTS);
   const step = Math.max(0, targetPlotIndex - freeSlots - 1);
 
   return Math.max(1, Math.round(baseCost * Math.pow(multiplier, step)));
@@ -117,7 +151,7 @@ async function getUserFarmState(discordId: string): Promise<{
   await supabase
     .from("discord_user_farms")
     .upsert(
-      { discord_id: discordId, unlocked_plots: 2 },
+      { discord_id: discordId, unlocked_plots: DEFAULT_UNLOCKED_PLOTS },
       { onConflict: "discord_id", ignoreDuplicates: true }
     );
 
@@ -136,7 +170,9 @@ async function getUserFarmState(discordId: string): Promise<{
       .order("plot_index", { ascending: true }),
   ]);
 
-  const unlockedPlots = farmData?.unlocked_plots ?? 2;
+  const unlockedPlots = Number(
+    farmData?.unlocked_plots ?? DEFAULT_UNLOCKED_PLOTS
+  );
   const plotsMap = new Map<number, PlotRow>();
   for (const row of (plotsData ?? []) as PlotRow[]) {
     plotsMap.set(row.plot_index, row);
@@ -151,7 +187,7 @@ export async function execute(message: Message): Promise<void> {
     .replace(/^!(plant|farm)\b/i, "")
     .trim();
 
-  // 1. Gõ !plant -> Hiện lưới icon mỗi hàng đúng 10 ô
+  // 1. !plant -> Lưới icon mỗi hàng 10 ô
   if (!rawArgs) {
     const { unlockedPlots, plotsMap } = await getUserFarmState(
       message.author.id
@@ -167,7 +203,7 @@ export async function execute(message: Message): Promise<void> {
           rowIcons.push("🔒");
         } else {
           const plot = plotsMap.get(i);
-          if (plot && plot.seed_item_code) {
+          if (plot?.seed_item_code) {
             rowIcons.push(plot.is_locked ? "🔐" : "✅");
           } else {
             rowIcons.push("❌");
@@ -182,16 +218,19 @@ export async function execute(message: Message): Promise<void> {
       unlockedPlots < MAX_PLOTS
         ? await getPlotUnlockPreviewCost(unlockedPlots + 1)
         : null;
+
     const footerHint = nextCost
       ? `Đã mở ${unlockedPlots}/${MAX_PLOTS} ô • Mở ô #${unlockedPlots + 1}: !plant unlock (${nextCost} điểm)`
       : `Đã mở tối đa ${MAX_PLOTS}/${MAX_PLOTS} ô ruộng`;
 
+    const avatarUrl = normalizeUrl(
+      message.author.displayAvatarURL({ size: 256 })
+    );
+
     const embed = new EmbedBuilder()
       .setColor(0x22c55e)
-      .setTitle(
-        `Linh Điền — ${message.member?.displayName ?? message.author.displayName}`
-      )
-      .setThumbnail(message.author.displayAvatarURL({ size: 256 }))
+      .setTitle(`Linh Điền — ${getDisplayName(message)}`)
+      .setThumbnail(avatarUrl)
       .setDescription(
         `✅ Đã trồng  |  🔐 Khóa thu hoạch  |  ❌ Chưa trồng  |  🔒 Chưa mở\n\n` +
           gridLines.join("\n")
@@ -248,11 +287,13 @@ export async function execute(message: Message): Promise<void> {
       let statusText = "⏳ Đang lớn";
       if (p.ready_at) {
         const readyMs = new Date(p.ready_at).getTime();
-        if (readyMs <= nowMs) {
-          statusText = "✅ Đã chín";
-        } else {
-          const readyTs = Math.floor(readyMs / 1000);
-          statusText = `⏳ Chín <t:${readyTs}:R>`;
+        if (!Number.isNaN(readyMs)) {
+          if (readyMs <= nowMs) {
+            statusText = "✅ Đã chín";
+          } else {
+            const readyTs = Math.floor(readyMs / 1000);
+            statusText = `⏳ Chín <t:${readyTs}:R>`;
+          }
         }
       }
 
@@ -260,7 +301,6 @@ export async function execute(message: Message): Promise<void> {
       return `• **Ô #${p.plot_index}**${lockTag}: **${seedName}** (${statusText})\n  ↳ ${badges}`;
     };
 
-    // Soi riêng 1 ô cụ thể: !plant mutations #16 hoặc !plant mutations o 16
     const specificPlotMatch = mutSubArg.match(/^(?:#|(?:o|slot)\s*)(\d+)$/i);
     if (specificPlotMatch) {
       const targetIdx = Number.parseInt(specificPlotMatch[1], 10);
@@ -275,9 +315,7 @@ export async function execute(message: Message): Promise<void> {
       const line = await formatPlotMutLine(found);
       const embed = new EmbedBuilder()
         .setColor(0xa855f7)
-        .setTitle(
-          `✨ Đột Biến Ô #${targetIdx} — ${message.member?.displayName ?? message.author.displayName}`
-        )
+        .setTitle(`✨ Đột Biến Ô #${targetIdx} — ${getDisplayName(message)}`)
         .setDescription(line)
         .setFooter({
           text: "Gõ !plant mutations để xem theo từng nhóm (5 ô/nhóm) hoặc !harvest <stt> để thu hoạch ô này.",
@@ -288,7 +326,6 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    // Xem theo nhóm (mỗi nhóm 5 ô đột biến)
     const totalPages = Math.max(
       1,
       Math.ceil(mutatedPlots.length / MUTATIONS_PER_PAGE)
@@ -296,7 +333,11 @@ export async function execute(message: Message): Promise<void> {
     let page = 1;
     if (mutSubArg) {
       const parsedPage = Number.parseInt(mutSubArg, 10);
-      if (Number.isNaN(parsedPage) || parsedPage < 1 || parsedPage > totalPages) {
+      if (
+        Number.isNaN(parsedPage) ||
+        parsedPage < 1 ||
+        parsedPage > totalPages
+      ) {
         await message.reply(
           `Nhóm đột biến không hợp lệ. Hiện có **${totalPages}** nhóm (mỗi nhóm tối đa **${MUTATIONS_PER_PAGE}** ô). Dùng \`!plant mutations 1\`..` +
             `\`${totalPages}\` hoặc \`!plant mutations #<stt>\`.`
@@ -313,7 +354,7 @@ export async function execute(message: Message): Promise<void> {
     const embed = new EmbedBuilder()
       .setColor(0xa855f7)
       .setTitle(
-        `✨ Ruộng Có Đột Biến (Nhóm ${page}/${totalPages}) — ${message.member?.displayName ?? message.author.displayName}`
+        `✨ Ruộng Có Đột Biến (Nhóm ${page}/${totalPages}) — ${getDisplayName(message)}`
       )
       .setDescription(lines.join("\n"))
       .setFooter({
@@ -325,11 +366,13 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 1C. Khóa / mở khóa thu hoạch ô ruộng (!plant lock <stt> hoặc !plant lock off <stt>)
+  // 1C. Khóa / mở khóa thu hoạch ô ruộng (!plant lock [off] <stt>)
   const lockMatch = rawArgs.match(/^lock(?:\s+(.+))?$/i);
   if (lockMatch) {
     const lockArgs = (lockMatch[1] ?? "").trim();
-    const { unlockedPlots, plotsMap } = await getUserFarmState(message.author.id);
+    const { unlockedPlots, plotsMap } = await getUserFarmState(
+      message.author.id
+    );
 
     if (!lockArgs) {
       const lockedPlots = Array.from(plotsMap.values())
@@ -416,7 +459,7 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // 2. Mở khóa mảnh ruộng (!plant unlock hoặc !plant unlock 3-5 hoặc !plant unlock 3,5)
+  // 2. Mở khóa mảnh ruộng (!plant unlock [stt])
   const unlockMatch = rawArgs.match(/^unlock(?:\s+(.+))?$/i);
   if (unlockMatch) {
     const specArg = unlockMatch[1]?.trim();
@@ -436,7 +479,7 @@ export async function execute(message: Message): Promise<void> {
         return;
       }
 
-      const res = data as UnlockResult | null;
+      const res = data as UnlockSingleResult | null;
       if (!res?.ok) {
         if (res?.reason === "max_reached") {
           await message.reply(
@@ -485,20 +528,7 @@ export async function execute(message: Message): Promise<void> {
       return;
     }
 
-    const res = data as {
-      ok?: boolean;
-      reason?: string;
-      unlocked?: number;
-      unlocked_plots?: number[];
-      new_total_unlocked?: number;
-      total_cost?: number;
-      current_points?: number;
-      remaining_points?: number;
-      expected_next?: number;
-      max_plots?: number;
-      target_plots?: number[];
-    } | null;
-
+    const res = data as UnlockBatchResult | null;
     if (!res?.ok) {
       if (res?.reason === "already_unlocked") {
         await message.reply(
