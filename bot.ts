@@ -10,7 +10,6 @@ import { startAdminAndHealthServer } from "./adminServer.js";
 import { startWeatherLoop } from "./mutations.js";
 
 const PREFIX = "!";
-const LOGIN_WARN_TIMEOUT_MS = 30_000;
 
 const client = new Client({
   intents: [
@@ -20,10 +19,7 @@ const client = new Client({
   ],
 });
 
-let isBotReady = false;
-let loginAttemptStartedAt = 0;
-
-// Bắt mọi lần dính rate limit từ Discord REST API (bao gồm /gateway/bot, messages, interactions...)
+// Bắt mọi lần dính rate limit từ Discord REST API
 client.rest.on(RESTEvents.RateLimited, (info) => {
   console.warn("[RATE LIMIT]", {
     route: info.route,
@@ -69,13 +65,10 @@ client.on(Events.ShardResume, (shardId, replayedEvents) => {
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
-  isBotReady = true;
-  const elapsedMs =
-    loginAttemptStartedAt > 0 ? Date.now() - loginAttemptStartedAt : -1;
   const cmds = await getAllCommands(true);
   startWeatherLoop();
   console.log(
-    `Bot đã online: ${readyClient.user.tag} (sau ${elapsedMs}ms) | Đã nạp tự động ${cmds.length} lệnh: ${cmds
+    `Bot đã online: ${readyClient.user.tag} | Đã nạp tự động ${cmds.length} lệnh: ${cmds
       .map((c) => `!${c.meta.name}`)
       .join(", ")}`
   );
@@ -165,35 +158,16 @@ async function checkGatewayQuota(token: string) {
 }
 
 async function bootstrapDiscordClient() {
-  if (process.env.DISABLE_DISCORD === "true") {
-    console.log("[WEB-ONLY] DISABLE_DISCORD=true — Bỏ qua đăng nhập Discord, chỉ chạy Web (/play & /admin) + Weather Loop.");
-    startWeatherLoop();
-    return;
-  }
-
   const token = process.env.DISCORD_TOKEN?.trim();
   if (!token) {
-    console.warn("[WEB-ONLY] Không có DISCORD_TOKEN — Chỉ chạy Web (/play & /admin) + Weather Loop.");
-    startWeatherLoop();
+    console.error("Thiếu biến môi trường DISCORD_TOKEN!");
     return;
   }
 
   await checkGatewayQuota(token);
 
-  loginAttemptStartedAt = Date.now();
-  console.log("[LOGIN] Đang gọi client.login()...");
-
-  setTimeout(() => {
-    if (!isBotReady) {
-      console.warn(
-        `[LOGIN TIMEOUT] Đã qua ${LOGIN_WARN_TIMEOUT_MS}ms kể từ lúc gọi client.login() nhưng ClientReady chưa kích hoạt. Hãy kiểm tra [RATE LIMIT], [GW DEBUG] hoặc Privileged Intents.`
-      );
-    }
-  }, LOGIN_WARN_TIMEOUT_MS);
-
   try {
     await client.login(token);
-    console.log("[LOGIN] client.login() đã resolve token/gateway handshake.");
   } catch (err) {
     console.error("Lỗi đăng nhập Discord:", err);
   }
