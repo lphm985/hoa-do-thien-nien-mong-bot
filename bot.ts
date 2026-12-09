@@ -1,10 +1,16 @@
 import "dotenv/config";
-import { Client, Events, GatewayIntentBits } from "discord.js";
+import {
+  Client,
+  Events,
+  GatewayIntentBits,
+  RESTEvents,
+} from "discord.js";
 import { getAllCommands } from "./commandLoader.js";
 import { startAdminAndHealthServer } from "./adminServer.js";
 import { startWeatherLoop } from "./mutations.js";
 
 const PREFIX = "!";
+const LOGIN_WARN_TIMEOUT_MS = 30_000;
 
 const client = new Client({
   intents: [
@@ -12,6 +18,36 @@ const client = new Client({
     GatewayIntentBits.GuildMessages,
     GatewayIntentBits.MessageContent,
   ],
+});
+
+let isBotReady = false;
+let loginAttemptStartedAt = 0;
+
+// Bắt mọi lần dính rate limit từ Discord REST API (bao gồm /gateway/bot, messages, interactions...)
+client.rest.on(RESTEvents.RateLimited, (info) => {
+  console.warn("[RATE LIMIT]", {
+    route: info.route,
+    method: info.method,
+    timeoutMs: info.timeToReset,
+    limit: info.limit,
+    global: info.global,
+    scope: info.scope,
+  });
+});
+
+// Lọc log debug liên quan đến rate limit, kết nối Gateway, Identify và Session
+client.on(Events.Debug, (msg) => {
+  if (
+    msg.includes("429") ||
+    msg.toLowerCase().includes("rate limit") ||
+    msg.includes("Identifying") ||
+    msg.includes("Session") ||
+    msg.includes("Heartbeat") ||
+    msg.includes("Connecting") ||
+    msg.includes("Resuming")
+  ) {
+    console.log("[GW DEBUG]", msg);
+  }
 });
 
 client.on(Events.Error, (err) => {
@@ -33,10 +69,13 @@ client.on(Events.ShardResume, (shardId, replayedEvents) => {
 });
 
 client.once(Events.ClientReady, async (readyClient) => {
+  isBotReady = true;
+  const elapsedMs =
+    loginAttemptStartedAt > 0 ? Date.now() - loginAttemptStartedAt : -1;
   const cmds = await getAllCommands(true);
   startWeatherLoop();
   console.log(
-    `Bot đã online: ${readyClient.user.tag} | Đã nạp tự động ${cmds.length} lệnh: ${cmds
+    `Bot đã online: ${readyClient.user.tag} (sau ${elapsedMs}ms) | Đã nạp tự động ${cmds.length} lệnh: ${cmds
       .map((c) => `!${c.meta.name}`)
       .join(", ")}`
   );
@@ -93,12 +132,65 @@ client.on(Events.InteractionCreate, async (interaction) => {
   }
 });
 
-if (!process.env.DISCORD_TOKEN) {
-  console.error("Thiếu biến môi trường DISCORD_TOKEN!");
+async function checkGatewayQuota(token: string) {
+  try {
+    const res = await fetch("https://discord.com/api/v10/gateway/bot", {
+      headers: { Authorization: `Bot ${token}` },
+    });
+    const retryAfter = res.headers.get("retry-after");
+    const rateLimitScope = res.headers.get("x-ratelimit-scope");
+    const rawText = await res.text();
+
+    console.log(
+      `[GATEWAY CHECK] status=${res.status} retryAfter=${retryAfter ?? "none"} scope=${rateLimitScope ?? "none"}`
+    );
+
+    try {
+      const data = JSON.parse(rawText);
+      console.log("[GATEWAY CHECK] data:", JSON.stringify(data));
+      if (data?.session_start_limit) {
+        console.log("[GATEWAY QUOTA]", {
+          total: data.session_start_limit.total,
+          remaining: data.session_start_limit.remaining,
+          resetAfterMs: data.session_start_limit.reset_after,
+          maxConcurrency: data.session_start_limit.max_concurrency,
+        });
+      }
+    } catch {
+      console.log("[GATEWAY CHECK] body:", rawText);
+    }
+  } catch (err) {
+    console.error("[GATEWAY CHECK] Lỗi gọi /gateway/bot:", err);
+  }
 }
 
-void client.login(process.env.DISCORD_TOKEN).catch((err) => {
-  console.error("Lỗi đăng nhập Discord:", err);
-});
+async function bootstrapDiscordClient() {
+  const token = process.env.DISCORD_TOKEN?.trim();
+  if (!token) {
+    console.error("Thiếu biến môi trường DISCORD_TOKEN!");
+    return;
+  }
+
+  await checkGatewayQuota(token);
+
+  loginAttemptStartedAt = Date.now();
+  console.log("[LOGIN] Đang gọi client.login()...");
+
+  setTimeout(() => {
+    if (!isBotReady) {
+      console.warn(
+        `[LOGIN TIMEOUT] Đã qua ${LOGIN_WARN_TIMEOUT_MS}ms kể từ lúc gọi client.login() nhưng ClientReady chưa kích hoạt. Hãy kiểm tra [RATE LIMIT], [GW DEBUG] hoặc Privileged Intents.`
+      );
+    }
+  }, LOGIN_WARN_TIMEOUT_MS);
+
+  try {
+    await client.login(token);
+    console.log("[LOGIN] client.login() đã resolve token/gateway handshake.");
+  } catch (err) {
+    console.error("Lỗi đăng nhập Discord:", err);
+  }
+}
 
 startAdminAndHealthServer();
+void bootstrapDiscordClient();
