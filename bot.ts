@@ -1,4 +1,4 @@
-Import "dotenv/config";
+import "dotenv/config";
 import { Client, Events, GatewayIntentBits } from "discord.js";
 import { getAllCommands } from "./commandLoader.js";
 import { startAdminAndHealthServer } from "./adminServer.js";
