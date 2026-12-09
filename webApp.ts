@@ -359,7 +359,7 @@ export async function handleWebAppRequest(
 
       let resolvedDiscordId = "";
       if (discordId) {
-        const fromCode = consumeDiscordLinkCode(discordId);
+        const fromCode = await consumeDiscordLinkCode(discordId);
         if (fromCode) {
           resolvedDiscordId = fromCode;
         } else if (/^\d{15,22}$/.test(discordId)) {
@@ -491,7 +491,7 @@ export async function handleWebAppRequest(
     try {
       const body = await readJsonBody(req);
       const code = String(body.code ?? "").trim();
-      const discordId = consumeDiscordLinkCode(code);
+      const discordId = await consumeDiscordLinkCode(code);
       if (!discordId) {
         sendJson(res, 400, {
           ok: false,
@@ -852,33 +852,62 @@ export async function handleWebAppRequest(
         return true;
       }
 
-      const [enrichedUserMsg] = await enrichMessages([userMsg as WebMessageRow]);
-      const createdMessages: WebMessageRow[] = [enrichedUserMsg];
+      const createdMessages: WebMessageRow[] = [
+        {
+          ...(userMsg as WebMessageRow),
+          sender_name: user.display_name,
+          sender_username: user.username,
+        },
+      ];
 
       if (finalContent.startsWith("!")) {
         const botReplies = await runWebCommand(user, finalContent);
         for (const botRes of botReplies) {
-          const { data: botMsg } = await supabase
+          const basePayload: Record<string, unknown> = {
+            channel_type: "private_cmd",
+            sender_id: user.id,
+            recipient_id: user.id,
+            content: botRes.content,
+            embeds_json: botRes.embeds.length > 0 ? botRes.embeds : null,
+            is_bot: true,
+          };
+
+          let { data: botMsg, error: botErr } = await supabase
             .from("web_messages")
-            .insert({
-              channel_type: "private_cmd",
-              sender_id: user.id,
-              recipient_id: user.id,
-              content: botRes.content,
-              embeds_json: botRes.embeds.length > 0 ? botRes.embeds : null,
-              components_json:
-                botRes.components.length > 0 ? botRes.components : null,
-              is_bot: true,
-            })
+            .insert(
+              botRes.components.length > 0
+                ? { ...basePayload, components_json: botRes.components }
+                : basePayload
+            )
             .select("*")
             .single();
 
-          if (botMsg) {
-            const [enrichedBotMsg] = await enrichMessages([
-              botMsg as WebMessageRow,
-            ]);
-            createdMessages.push(enrichedBotMsg);
+          if (botErr && botRes.components.length > 0) {
+            const retry = await supabase
+              .from("web_messages")
+              .insert(basePayload)
+              .select("*")
+              .single();
+            botMsg = retry.data;
+            botErr = retry.error;
           }
+
+          createdMessages.push({
+            id: botMsg ? String(botMsg.id) : `tmp_${Date.now()}_${Math.random()}`,
+            channel_type: "private_cmd",
+            sender_id: user.id,
+            recipient_id: user.id,
+            content: botRes.content,
+            embeds_json: botRes.embeds.length > 0 ? botRes.embeds : null,
+            components_json:
+              botRes.components.length > 0 ? botRes.components : null,
+            is_bot: true,
+            created_at: botMsg
+              ? String(botMsg.created_at)
+              : new Date().toISOString(),
+            sender_name: "Hoạ Đồ Bot",
+            sender_username: "bot",
+          });
         }
       }
 
@@ -928,47 +957,97 @@ export async function handleWebAppRequest(
 
       let updatedMessage: WebMessageRow | undefined;
       if (result.updated && messageId) {
-        const { data: updRow } = await supabase
+        const updBase = {
+          content: result.updated.content,
+          embeds_json:
+            result.updated.embeds.length > 0 ? result.updated.embeds : null,
+        };
+        let { data: updRow, error: updErr } = await supabase
           .from("web_messages")
-          .update({
-            content: result.updated.content,
-            embeds_json:
-              result.updated.embeds.length > 0 ? result.updated.embeds : null,
-            components_json:
-              result.updated.components.length > 0
-                ? result.updated.components
-                : null,
-          })
+          .update(
+            result.updated.components.length > 0
+              ? { ...updBase, components_json: result.updated.components }
+              : updBase
+          )
           .eq("id", messageId)
           .select("*")
           .maybeSingle();
 
-        if (updRow) {
-          const [enrichedUpd] = await enrichMessages([updRow as WebMessageRow]);
-          updatedMessage = enrichedUpd;
+        if (updErr) {
+          const retryUpd = await supabase
+            .from("web_messages")
+            .update(updBase)
+            .eq("id", messageId)
+            .select("*")
+            .maybeSingle();
+          updRow = retryUpd.data;
         }
+
+        updatedMessage = {
+          id: messageId,
+          channel_type: "private_cmd",
+          sender_id: user.id,
+          recipient_id: user.id,
+          content: result.updated.content,
+          embeds_json:
+            result.updated.embeds.length > 0 ? result.updated.embeds : null,
+          components_json:
+            result.updated.components.length > 0
+              ? result.updated.components
+              : null,
+          is_bot: true,
+          created_at: updRow
+            ? String(updRow.created_at)
+            : new Date().toISOString(),
+          sender_name: "Hoạ Đồ Bot",
+          sender_username: "bot",
+        };
       }
 
       const newMessages: WebMessageRow[] = [];
       for (const fu of result.followUps) {
-        const { data: fuRow } = await supabase
+        const fuBase: Record<string, unknown> = {
+          channel_type: "private_cmd",
+          sender_id: user.id,
+          recipient_id: user.id,
+          content: fu.content,
+          embeds_json: fu.embeds.length > 0 ? fu.embeds : null,
+          is_bot: true,
+        };
+        let { data: fuRow, error: fuErr } = await supabase
           .from("web_messages")
-          .insert({
-            channel_type: "private_cmd",
-            sender_id: user.id,
-            recipient_id: user.id,
-            content: fu.content,
-            embeds_json: fu.embeds.length > 0 ? fu.embeds : null,
-            components_json:
-              fu.components.length > 0 ? fu.components : null,
-            is_bot: true,
-          })
+          .insert(
+            fu.components.length > 0
+              ? { ...fuBase, components_json: fu.components }
+              : fuBase
+          )
           .select("*")
           .single();
-        if (fuRow) {
-          const [enrichedFu] = await enrichMessages([fuRow as WebMessageRow]);
-          newMessages.push(enrichedFu);
+
+        if (fuErr && fu.components.length > 0) {
+          const retryFu = await supabase
+            .from("web_messages")
+            .insert(fuBase)
+            .select("*")
+            .single();
+          fuRow = retryFu.data;
         }
+
+        newMessages.push({
+          id: fuRow ? String(fuRow.id) : `tmp_fu_${Date.now()}`,
+          channel_type: "private_cmd",
+          sender_id: user.id,
+          recipient_id: user.id,
+          content: fu.content,
+          embeds_json: fu.embeds.length > 0 ? fu.embeds : null,
+          components_json: fu.components.length > 0 ? fu.components : null,
+          is_bot: true,
+          created_at: fuRow
+            ? String(fuRow.created_at)
+            : new Date().toISOString(),
+          sender_name: "Hoạ Đồ Bot",
+          sender_username: "bot",
+        });
       }
 
       sendJson(res, 200, {
@@ -1705,6 +1784,36 @@ function renderPlayPage(): string {
       var text = inp.value.trim();
       if (!text) return;
       inp.value = '';
+
+      var tempUserEl = null;
+      var tempBotEl = null;
+      if (activeChannel === 'private_cmd') {
+        var feed = document.getElementById('chat-feed');
+        tempUserEl = document.createElement('div');
+        tempUserEl.className = 'msg';
+        tempUserEl.innerHTML = renderMessageHtml({
+          id: 'tmp_u',
+          sender_name: currentUser.display_name,
+          content: text,
+          created_at: new Date().toISOString()
+        });
+        feed.appendChild(tempUserEl);
+
+        if (text.startsWith('!')) {
+          tempBotEl = document.createElement('div');
+          tempBotEl.className = 'msg';
+          tempBotEl.innerHTML = renderMessageHtml({
+            id: 'tmp_b',
+            sender_name: 'Hoạ Đồ Bot',
+            is_bot: true,
+            content: '⏳ Đang xử lý lệnh...',
+            created_at: new Date().toISOString()
+          });
+          feed.appendChild(tempBotEl);
+        }
+        feed.scrollTop = feed.scrollHeight;
+      }
+
       var res = await fetch('/api/play/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1715,8 +1824,17 @@ function renderPlayPage(): string {
         })
       });
       var data = await res.json();
+      if (tempUserEl) tempUserEl.remove();
+      if (tempBotEl) tempBotEl.remove();
+
       if (!data.ok) {
-        alert(data.error || 'Không gửi được.');
+        appendMessage({
+          id: 'err_' + Date.now(),
+          sender_name: 'Hệ thống',
+          is_bot: true,
+          content: '⚠️ ' + (data.error || 'Không gửi được.'),
+          created_at: new Date().toISOString()
+        });
         return;
       }
       if (activeChannel === 'private_cmd' && data.messages) {

@@ -50,7 +50,7 @@ type FakeDiscordUser = {
   username: string;
   displayName: string;
   bot: boolean;
-  displayAvatarURL: () => string;
+  displayAvatarURL: () => string | undefined;
   toString: () => string;
 };
 
@@ -75,7 +75,7 @@ function makeFakeUser(u: {
     username: u.username,
     displayName: u.display_name,
     bot: false,
-    displayAvatarURL: () => "",
+    displayAvatarURL: () => undefined,
     toString: () => `**${u.display_name}**`,
   };
 }
