@@ -602,4 +602,115 @@ export async function execute(message: Message): Promise<void> {
           ? "✅ **Trạng thái:** Đã trồng • 🌟 **Đã chín** (sẵn sàng thu hoạch)"
           : `✅ **Trạng thái:** Đã trồng • ⏳ Đang lớn *(còn **${formatDuration((readyMs - now) / 1000)}**)*`
       )
- 
+      .addFields(
+        {
+          name: "Hạt giống đã gieo",
+          value: `**${seedDef?.name ?? plot.seed_item_code}**`,
+          inline: true,
+        },
+        {
+          name: "Nông sản thu hoạch",
+          value: `**x${recipe?.harvest_quantity ?? 1} ${harvestDef?.name ?? recipe?.harvest_item_code ?? "Chưa rõ"}**`,
+          inline: true,
+        },
+        {
+          name: "Thời gian gieo & chín",
+          value:
+            `• Gieo lúc: ${plantedUnix ? `<t:${plantedUnix}:T>` : "Không rõ"}\n` +
+            `• Chín lúc: <t:${readyUnix}:T> (<t:${readyUnix}:R>)`,
+          inline: false,
+        }
+      );
+
+    if (mutCodes.length > 0) {
+      detailEmbed.addFields({
+        name: "Đột biến hiện có",
+        value: formatMutationBadges(mutCodes, mutMap),
+        inline: false,
+      });
+    }
+
+    await message.reply({ embeds: [detailEmbed] });
+    return;
+  }
+
+  // 4. Gieo hạt giống lên 1 hoặc nhiều ô (!plant 1-3,5 thanh thuy hat)
+  const firstSpaceIdx = rawArgs.search(/\s+/);
+  if (firstSpaceIdx === -1) {
+    await message.reply(
+      "Thiếu tên hoặc mã hạt giống! Ví dụ: `!plant 1 thanh thuy hat` hoặc `!plant 1-3,5 thanh thuy hat`"
+    );
+    return;
+  }
+
+  const plotSpec = rawArgs.slice(0, firstSpaceIdx).trim();
+  const seedQuery = rawArgs.slice(firstSpaceIdx + 1).trim();
+
+  const plotIndices = parsePlotIndices(plotSpec);
+  if (!plotIndices || plotIndices.length === 0) {
+    await message.reply(
+      `Định dạng số thứ tự ô ruộng không hợp lệ (\`${plotSpec}\`). Hãy dùng dạng \`1\`, \`1-4\` hoặc \`1,3,5\`.`
+    );
+    return;
+  }
+
+  const seedDef = await findItemByCodeOrName(seedQuery);
+  if (!seedDef) {
+    await message.reply(
+      `Không tìm thấy vật phẩm hạt giống \`${seedQuery}\` trong hệ thống.`
+    );
+    return;
+  }
+
+  const { data, error } = await supabase.rpc("plant_seeds_on_plots", {
+    p_discord_id: message.author.id,
+    p_plot_indices: plotIndices,
+    p_seed_code: seedDef.code,
+  });
+
+  if (error) {
+    console.error("Lỗi gọi RPC plant_seeds_on_plots:", error);
+    await message.reply("Có lỗi khi gieo hạt giống, thử lại sau nhé.");
+    return;
+  }
+
+  const res = data as PlantResult | null;
+  if (!res?.ok) {
+    if (res?.reason === "not_a_seed") {
+      await message.reply(
+        `**${seedDef.name}** không phải là hạt giống có thể gieo trồng (chưa có công thức trên hệ thống).`
+      );
+      return;
+    }
+    if (res?.reason === "not_enough_seeds") {
+      await message.reply(
+        `Bạn không đủ **${seedDef.name}** trong túi (còn **${res.remaining_seeds ?? 0}**).`
+      );
+      return;
+    }
+    if (res?.reason === "no_valid_plots") {
+      const skipList = (res.skipped ?? []).join(", ");
+      await message.reply(
+        `Không có ô hợp lệ để gieo trồng.${skipList ? ` Lý do bỏ qua: ${skipList}.` : ""}`
+      );
+      return;
+    }
+    await message.reply("Không thể gieo hạt giống lúc này.");
+    return;
+  }
+
+  const plantedList = (res.planted ?? []).map((n) => `#${n}`).join(", ");
+  const skippedList = (res.skipped ?? []).join(", ");
+  const growSec = Number(res.grow_seconds ?? 0);
+
+  let replyText =
+    `🌱 Đã gieo **${seedDef.name}** lên các ô: **${plantedList || "—"}**` +
+    (growSec > 0 ? ` (chín sau **${formatDuration(growSec)}**)` : "") +
+    `\nSố hạt còn lại trong túi: **${res.remaining_seeds ?? 0}**.`;
+
+  if (skippedList) {
+    replyText += `\n⚠️ Đã bỏ qua: ${skippedList}.`;
+  }
+
+  await message.reply(replyText);
+}
