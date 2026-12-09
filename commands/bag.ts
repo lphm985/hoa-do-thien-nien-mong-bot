@@ -5,6 +5,7 @@ import {
   findItemByCodeOrName,
   formatItemName,
   getItemByCode,
+  getRarityDot,
   getRarityEmbedColor,
 } from "../items.js";
 import { getShopSnapshot } from "../shopPricing.js";
@@ -52,22 +53,6 @@ type CropRecipeInfo = {
   harvest_quantity: number;
   grow_seconds: number;
 };
-
-const RARITY_DOT_MAP: Record<string, string> = {
-  "thường": "⚪",
-  "quý": "🟢",
-  "hiếm": "🟢",
-  "tinh anh": "🔵",
-  "sử thi": "🟣",
-  "huyền thoại": "🟡",
-  "truyền thuyết": "🟡",
-  "thần thoại": "🔴",
-};
-
-function getDot(rarity?: string | null): string {
-  const key = (rarity ?? "thường").trim().toLowerCase();
-  return RARITY_DOT_MAP[key] ?? "⚪";
-}
 
 function joinLinesSafely(lines: string[], maxLen: number): string {
   const kept: string[] = [];
@@ -576,7 +561,7 @@ export async function execute(message: Message): Promise<void> {
       pageCodes.map(async (code) => {
         const def = await getItemByCode(code);
         const name = def ? def.name : code;
-        const dot = getDot(def?.rarity);
+        const dot = getRarityDot(def?.rarity);
         const cropGroup = groupedCrops.get(code);
 
         if (cropGroup) {

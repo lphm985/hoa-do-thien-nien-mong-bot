@@ -19,6 +19,17 @@ type DiscordItemRow = {
   base_kg: number | null;
 };
 
+const RARITY_CANONICAL_MAP: Record<string, string> = {
+  "thường": "Thường",
+  "quý": "Quý",
+  "hiếm": "Quý",
+  "tinh anh": "Tinh Anh",
+  "sử thi": "Sử Thi",
+  "huyền thoại": "Huyền Thoại",
+  "truyền thuyết": "Huyền Thoại",
+  "thần thoại": "Thần Thoại",
+};
+
 const RARITY_DOT_MAP: Record<string, string> = {
   "thường": "⚪",
   "quý": "🟢",
@@ -41,15 +52,23 @@ const RARITY_EMBED_COLOR_MAP: Record<string, number> = {
   "thần thoại": 0xef4444,
 };
 
-export function formatItemName(name: string, rarity?: string | null): string {
+export function normalizeRarity(rarity?: string | null): string {
   const key = (rarity ?? "thường").trim().toLowerCase();
-  const dot = RARITY_DOT_MAP[key] ?? "⚪";
-  return `${dot} **${name}**`;
+  return RARITY_CANONICAL_MAP[key] ?? "Thường";
+}
+
+export function getRarityDot(rarity?: string | null): string {
+  const key = (rarity ?? "thường").trim().toLowerCase();
+  return RARITY_DOT_MAP[key] ?? "⚪";
+}
+
+export function formatItemName(name: string, rarity?: string | null): string {
+  return `${getRarityDot(rarity)} **${name}**`;
 }
 
 export function getRarityEmbedColor(rarity?: string | null): number {
   const key = (rarity ?? "thường").trim().toLowerCase();
-  return RARITY_EMBED_COLOR_MAP[key] ?? 0x38bdf8;
+  return RARITY_EMBED_COLOR_MAP[key] ?? 0xffffff;
 }
 
 export function calcWeightedPrice(

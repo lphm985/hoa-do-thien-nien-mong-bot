@@ -1,5 +1,6 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
+import { formatItemName, getItemByCode } from "../items.js";
 import {
   extractMutationCodes,
   formatMutationBadges,
@@ -209,6 +210,11 @@ export async function execute(message: Message): Promise<void> {
       }
     }
 
+    const itemDef = await getItemByCode(it.item_code);
+    const formattedName = formatItemName(
+      itemDef?.name ?? it.item_name,
+      itemDef?.rarity
+    );
     const weightNum = Number(it.weight_kg ?? 0);
     const kgText =
       weightNum > 0 ? ` — \`${weightNum.toFixed(1)}kg\`` : "";
@@ -221,7 +227,7 @@ export async function execute(message: Message): Promise<void> {
         : "";
 
     lootLines.push(
-      `• Ô #${it.slot}: **${it.item_name}**${kgText}${mutText}${idText}${qtyText}`
+      `• Ô #${it.slot}: ${formattedName}${kgText}${mutText}${idText}${qtyText}`
     );
   }
 

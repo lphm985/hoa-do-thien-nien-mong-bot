@@ -1,9 +1,10 @@
 import http from "node:http";
 import { URLSearchParams } from "node:url";
 import { supabase } from "./supabase.js";
-import { getActiveItems } from "./items.js";
+import { getActiveItems, getRarityDot, normalizeRarity } from "./items.js";
 import { getMutationMap, runWeatherTickNow } from "./mutations.js";
 import { getShopSnapshot } from "./shopPricing.js";
+import { attachWebAppWebSocket, handleWebAppRequest } from "./webApp.js";
 
 function escapeHtml(text: string): string {
   return text
@@ -123,8 +124,9 @@ type JsonWeatherMutationInput = {
 export function startAdminAndHealthServer(): void {
   const port = process.env.PORT || 3000;
 
-  http
-    .createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
+      if (await handleWebAppRequest(req, res)) return;
+
       const reqUrl = new URL(
         req.url ?? "/",
         `http://${req.headers.host ?? "localhost"}`
@@ -161,7 +163,7 @@ export function startAdminAndHealthServer(): void {
             .normalize("NFC")
             .trim()
             .replace(/\s+/g, " ");
-          const rarity = (form.get("rarity") ?? "Thường").trim();
+          const rarity = normalizeRarity(form.get("rarity") ?? "Thường");
           const dropPercent = Number(form.get("drop_percent") ?? "0");
           const baseKgRaw = Number(form.get("base_kg") ?? "0");
           const baseKg = Number.isNaN(baseKgRaw)
@@ -546,7 +548,7 @@ export function startAdminAndHealthServer(): void {
               return;
             }
 
-            const rarity = String(entry.rarity ?? "Thường").trim() || "Thường";
+            const rarity = normalizeRarity(String(entry.rarity ?? "Thường"));
             const dropPctRaw = Number(entry.drop_percent ?? 0);
             const dropPct = Number.isNaN(dropPctRaw)
               ? 0
@@ -863,7 +865,7 @@ export function startAdminAndHealthServer(): void {
             .normalize("NFC")
             .trim()
             .replace(/\s+/g, " ");
-          const rarity = (form.get("rarity") ?? "Quý").trim();
+          const rarity = normalizeRarity(form.get("rarity") ?? "Quý");
           const buyPrice = Math.max(
             0,
             Number.parseInt(form.get("buy_price") ?? "1000", 10) || 0
@@ -1836,7 +1838,7 @@ export function startAdminAndHealthServer(): void {
               "<tr>",
               `  <td><code>${escapeHtml(item.code)}</code></td>`,
               `  <td><strong>${escapeHtml(item.name)}</strong></td>`,
-              `  <td>${escapeHtml(item.rarity)}</td>`,
+              `  <td>${getRarityDot(item.rarity)} ${escapeHtml(normalizeRarity(item.rarity))}</td>`,
               `  <td>${pct}%</td>`,
               `  <td>${kgLabel}</td>`,
               `  <td>${item.is_active ? "Đang bật" : "Đã ẩn"}</td>`,
@@ -1845,7 +1847,7 @@ export function startAdminAndHealthServer(): void {
               '    <button type="button" class="btn-edit"',
               `      data-code="${escapeHtml(item.code)}"`,
               `      data-name="${escapeHtml(item.name)}"`,
-              `      data-rarity="${escapeHtml(item.rarity)}"`,
+              `      data-rarity="${escapeHtml(normalizeRarity(item.rarity))}"`,
               `      data-pct="${pct}"`,
               `      data-kg="${kgVal}"`,
               `      data-desc="${escapeHtml(item.description ?? "")}"`,
@@ -1932,7 +1934,7 @@ export function startAdminAndHealthServer(): void {
           .map((p) => {
             const def = itemMap.get(p.pack_item_code);
             const name = def?.name ?? p.pack_item_code;
-            const rarity = def?.rarity ?? "Quý";
+            const rarity = normalizeRarity(def?.rarity ?? "Quý");
             const buyPrice = Number(def?.base_price ?? 0);
             const shopOn = def?.shop_buy_enabled !== false;
             const desc = def?.description ?? "";
@@ -2704,8 +2706,10 @@ export function startAdminAndHealthServer(): void {
 
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
-    })
-    .listen(port, () => {
-      console.log(`Server & trang quan tri dang chay tai cong ${port}`);
     });
+
+  attachWebAppWebSocket(server);
+  server.listen(port, () => {
+    console.log(`Server & trang quan tri dang chay tai cong ${port}`);
+  });
 }

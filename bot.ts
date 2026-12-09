@@ -165,9 +165,16 @@ async function checkGatewayQuota(token: string) {
 }
 
 async function bootstrapDiscordClient() {
+  if (process.env.DISABLE_DISCORD === "true") {
+    console.log("[WEB-ONLY] DISABLE_DISCORD=true — Bỏ qua đăng nhập Discord, chỉ chạy Web (/play & /admin) + Weather Loop.");
+    startWeatherLoop();
+    return;
+  }
+
   const token = process.env.DISCORD_TOKEN?.trim();
   if (!token) {
-    console.error("Thiếu biến môi trường DISCORD_TOKEN!");
+    console.warn("[WEB-ONLY] Không có DISCORD_TOKEN — Chỉ chạy Web (/play & /admin) + Weather Loop.");
+    startWeatherLoop();
     return;
   }
 
