@@ -6,17 +6,6 @@ import {
   rollPrayItemDrop,
 } from "../items.js";
 
-console.log('[PRAY] 1. Bắt đầu xử lý:', new Date().toISOString());
-
-// Bước đọc/ghi Database
-const userData = await db.get(...); 
-console.log('[PRAY] 2. Xong Database:', new Date().toISOString());
-
-// Bước gửi tin nhắn trả lời
-await message.reply('...');
-console.log('[PRAY] 3. Đã gửi tin nhắn xong:', new Date().toISOString());
-
-
 export const commandInfo = {
   name: "pray",
   command: "!pray [@user]",
