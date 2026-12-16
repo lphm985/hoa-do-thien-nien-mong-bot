@@ -1961,7 +1961,12 @@ export function startAdminAndHealthServer(): void {
           getAllSeedEffectsRaw(),
         ]);
 
-        const items = itemsData ?? [];
+        const items = [...(itemsData ?? [])].sort((a, b) =>
+          String(a.code).localeCompare(String(b.code), "en", {
+            numeric: true,
+            sensitivity: "base",
+          })
+        );
         const recipes = recipesData ?? [];
         const gachaPacks = gachaPacksData ?? [];
         const gachaPackItems = gachaPackItemsData ?? [];
@@ -2360,7 +2365,9 @@ export function startAdminAndHealthServer(): void {
           seedCodesSet.add(eff.seed_item_code);
         }
         const seedOptionsHtml = Array.from(seedCodesSet)
-          .sort((a, b) => a.localeCompare(b))
+          .sort((a, b) =>
+            a.localeCompare(b, "en", { numeric: true, sensitivity: "base" })
+          )
           .map((code) => {
             const label = itemNameMap.get(code)
               ? `${itemNameMap.get(code)} (${code})`
