@@ -2164,6 +2164,7 @@ export function startAdminAndHealthServer(): void {
         const totalPercent = items
           .filter((i) => i.is_active)
           .reduce((sum, i) => sum + Number(i.drop_rate ?? 0) * 100, 0);
+        const pwAttr = escapeHtml(pw);
 
         const itemOptionsHtml = items
           .map(
@@ -2326,7 +2327,6 @@ export function startAdminAndHealthServer(): void {
         }
 
         const totalPctLabel = totalPercent.toFixed(2).replace(/\.00$/, "");
-        const pwAttr = escapeHtml(pw);
 
         const buildItemOptions = (selectedCode: string) =>
           items
