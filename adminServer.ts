@@ -4,6 +4,12 @@ import { supabase } from "./supabase.js";
 import { getActiveItems, getRarityDot, normalizeRarity } from "./items.js";
 import { getMutationMap, runWeatherTickNow } from "./mutations.js";
 import {
+  CONSUMABLE_EFFECT_META,
+  getAllConsumableEffectsRaw,
+  getConsumableEffectsMap,
+  type ConsumableEffectType,
+} from "./consumables.js";
+import {
   getAllSeedEffectsRaw,
   getSeedEffectsMap,
   SEED_EFFECT_META,
@@ -2241,6 +2247,107 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
+      // 9I. Lưu Vật phẩm dùng 1 lần (Tab 8)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-consumable"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const itemCode = (form.get("item_code") ?? "").trim().toLowerCase();
+          const effectType = (form.get("effect_type") ?? "protect_plot").trim();
+          const effectValue = Math.max(
+            0,
+            Number.parseFloat(form.get("effect_value") ?? "0") || 0
+          );
+          const durationSeconds = Math.max(
+            0,
+            Number.parseInt(form.get("duration_seconds") ?? "0", 10) || 0
+          );
+          const isActive = form.get("is_active") === "on";
+          const description = (form.get("description") ?? "").trim();
+
+          if (!itemCode) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Vui lòng chọn vật phẩm.");
+            return;
+          }
+
+          const { error } = await supabase
+            .from("discord_consumable_effects")
+            .upsert(
+              {
+                item_code: itemCode,
+                effect_type: effectType,
+                effect_value: effectValue,
+                duration_seconds: durationSeconds,
+                is_active: isActive,
+                description,
+              },
+              { onConflict: "item_code" }
+            );
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu vật phẩm dùng 1 lần: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          await getConsumableEffectsMap(true);
+          const msg = `Đã lưu vật phẩm dùng 1 lần: ${itemCode}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=consumables&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu consumable:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu vật phẩm dùng 1 lần.");
+        }
+        return;
+      }
+
+      // 9J. Xóa Vật phẩm dùng 1 lần (Tab 8)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/delete-consumable"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+          const itemCode = (form.get("item_code") ?? "").trim().toLowerCase();
+          if (itemCode) {
+            await supabase
+              .from("discord_consumable_effects")
+              .delete()
+              .eq("item_code", itemCode);
+            await getConsumableEffectsMap(true);
+          }
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=consumables&saved=1`,
+          });
+          res.end();
+        } catch {
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi xóa vật phẩm dùng 1 lần.");
+        }
+        return;
+      }
+
       // 10. Giao diện trang quản trị /admin
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
@@ -2260,7 +2367,9 @@ export function startAdminAndHealthServer(): void {
                     ? "weather"
                     : tabParam === "effects"
                       ? "effects"
-                      : "items";
+                      : tabParam === "consumables"
+                        ? "consumables"
+                        : "items";
 
         if (!checkPassword(pw)) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -2281,6 +2390,7 @@ export function startAdminAndHealthServer(): void {
           { data: weatherMutationsData },
           allSeedEffects,
           restockSnapshot,
+          allConsumables,
         ] = await Promise.all([
           supabase
             .from("discord_items")
@@ -2325,6 +2435,7 @@ export function startAdminAndHealthServer(): void {
             .order("weather_code", { ascending: true }),
           getAllSeedEffectsRaw(),
           getRestockSnapshot(),
+          getAllConsumableEffectsRaw(),
         ]);
 
         const items = [...(itemsData ?? [])].sort((a, b) =>
@@ -2841,6 +2952,47 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
+        const consumableTypeOptionsHtml = (
+          Object.keys(CONSUMABLE_EFFECT_META) as ConsumableEffectType[]
+        )
+          .map((k) => {
+            const m = CONSUMABLE_EFFECT_META[k];
+            return `<option value="${k}">${m.icon} ${escapeHtml(m.label)}</option>`;
+          })
+          .join("");
+
+        const consumableRowsHtml = allConsumables
+          .map((c) => {
+            const label = itemNameMap.get(c.item_code)
+              ? `${itemNameMap.get(c.item_code)} (${c.item_code})`
+              : c.item_code;
+            const meta = CONSUMABLE_EFFECT_META[c.effect_type];
+            const valText =
+              c.effect_type === "protect_plot"
+                ? c.duration_seconds > 0
+                  ? `${c.duration_seconds}s`
+                  : "Tới khi thu hoạch"
+                : `+${c.effect_value}% kg`;
+            return [
+              "<tr>",
+              `  <td><strong>${escapeHtml(label)}</strong></td>`,
+              `  <td>${meta.icon} ${escapeHtml(meta.label)}</td>`,
+              `  <td><strong>${valText}</strong></td>`,
+              `  <td>${c.is_active ? '<span class="badge-on">Đang bật</span>' : '<span class="badge-off">Đang tắt</span>'}</td>`,
+              `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(c.description)}</td>`,
+              '  <td style="white-space:nowrap">',
+              `    <button type="button" class="btn-edit" data-code="${escapeHtml(c.item_code)}" data-type="${escapeHtml(c.effect_type)}" data-val="${c.effect_value}" data-dur="${c.duration_seconds}" data-active="${c.is_active ? "1" : "0"}" data-desc="${escapeHtml(c.description)}" onclick="editConsumable(this)">Sửa</button>`,
+              '    <form method="POST" action="/admin/delete-consumable" style="display:inline;margin-left:4px" onsubmit="return confirm(\'Xóa cấu hình vật phẩm dùng 1 lần này?\')">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="item_code" value="${escapeHtml(c.item_code)}" />`,
+              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
+              "    </form>",
+              "  </td>",
+              "</tr>",
+            ].join("\n");
+          })
+          .join("\n");
+
         const noticeText = customMsg
           ? escapeHtml(customMsg)
           : "Đã lưu dữ liệu và cập nhật hệ thống thành công!";
@@ -2919,7 +3071,7 @@ export function startAdminAndHealthServer(): void {
         const clientScript = [
           "<script>",
           "function switchTab(tab) {",
-          "  ['items', 'recipes', 'shop', 'import', 'gacha', 'weather', 'effects'].forEach(function(t) {",
+          "  ['items', 'recipes', 'shop', 'import', 'gacha', 'weather', 'effects', 'consumables'].forEach(function(t) {",
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
@@ -2985,6 +3137,16 @@ export function startAdminAndHealthServer(): void {
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
           "  return true;",
           "}",
+          "function editConsumable(btn) {",
+          "  switchTab('consumables');",
+          "  document.getElementById('c-code').value = btn.dataset.code || '';",
+          "  document.getElementById('c-type').value = btn.dataset.type || 'protect_plot';",
+          "  document.getElementById('c-val').value = btn.dataset.val || '0';",
+          "  document.getElementById('c-dur').value = btn.dataset.dur || '0';",
+          "  document.getElementById('c-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('c-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('cons-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
           "function addSeedEffectRow(btn) {",
           "  var form = btn.closest('form');",
           "  var tbody = form.querySelector('.batch-tbody');",
@@ -3016,6 +3178,16 @@ export function startAdminAndHealthServer(): void {
           "  });",
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
           "  return true;",
+          "}",
+          "function editConsumable(btn) {",
+          "  switchTab('consumables');",
+          "  document.getElementById('c-code').value = btn.dataset.code || '';",
+          "  document.getElementById('c-type').value = btn.dataset.type || 'protect_plot';",
+          "  document.getElementById('c-val').value = btn.dataset.val || '0';",
+          "  document.getElementById('c-dur').value = btn.dataset.dur || '0';",
+          "  document.getElementById('c-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('c-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('cons-form').scrollIntoView({ behavior: 'smooth' });",
           "}",
           "function addWeatherMutRow(btn) {",
           "  var form = btn.closest('form');",
@@ -3041,6 +3213,16 @@ export function startAdminAndHealthServer(): void {
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
           "  return true;",
           "}",
+          "function editConsumable(btn) {",
+          "  switchTab('consumables');",
+          "  document.getElementById('c-code').value = btn.dataset.code || '';",
+          "  document.getElementById('c-type').value = btn.dataset.type || 'protect_plot';",
+          "  document.getElementById('c-val').value = btn.dataset.val || '0';",
+          "  document.getElementById('c-dur').value = btn.dataset.dur || '0';",
+          "  document.getElementById('c-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('c-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('cons-form').scrollIntoView({ behavior: 'smooth' });",
+          "}",
           "function addSeedEffectRow(btn) {",
           "  var form = btn.closest('form');",
           "  var tbody = form.querySelector('.batch-tbody');",
@@ -3072,6 +3254,16 @@ export function startAdminAndHealthServer(): void {
           "  });",
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
           "  return true;",
+          "}",
+          "function editConsumable(btn) {",
+          "  switchTab('consumables');",
+          "  document.getElementById('c-code').value = btn.dataset.code || '';",
+          "  document.getElementById('c-type').value = btn.dataset.type || 'protect_plot';",
+          "  document.getElementById('c-val').value = btn.dataset.val || '0';",
+          "  document.getElementById('c-dur').value = btn.dataset.dur || '0';",
+          "  document.getElementById('c-active').checked = btn.dataset.active === '1';",
+          "  document.getElementById('c-desc').value = btn.dataset.desc || '';",
+          "  document.getElementById('cons-form').scrollIntoView({ behavior: 'smooth' });",
           "}",
           "function editItem(btn) {",
           "  switchTab('items');",
@@ -3241,6 +3433,7 @@ export function startAdminAndHealthServer(): void {
           `      <button type="button" id="btn-tab-gacha" class="tab-btn ${activeTab === "gacha" ? "active" : ""}" onclick="switchTab('gacha')">5. Túi Hạt &amp; Mở rộng (${gachaPacks.length})</button>`,
           `      <button type="button" id="btn-tab-weather" class="tab-btn ${activeTab === "weather" ? "active" : ""}" onclick="switchTab('weather')">6. Thời tiết &amp; Đột biến (${weathers.length})</button>`,
       `      <button type="button" id="btn-tab-effects" class="tab-btn ${activeTab === "effects" ? "active" : ""}" onclick="switchTab('effects')">7. Hiệu ứng Hạt (${effectsBySeed.size})</button>`,
+      `      <button type="button" id="btn-tab-consumables" class="tab-btn ${activeTab === "consumables" ? "active" : ""}" onclick="switchTab('consumables')">8. Đồ dùng 1 lần (${allConsumables.length})</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -3461,6 +3654,24 @@ export function startAdminAndHealthServer(): void {
           `        <template id="tpl-eff-modes">${buildStackModeOptions("unique")}</template>`,
           seedEffectAccordionsHtml || '<p style="color:#94a3b8;margin:0">Chưa có hạt giống nào được gắn hiệu ứng. Hãy thêm ở form phía trên!</p>',
           "      </div>",
+          "    </div>",
+          `    <div id="panel-consumables" class="tab-panel ${activeTab === "consumables" ? "active" : ""}">`,
+          '      <form id="cons-form" class="card" method="POST" action="/admin/save-consumable">',
+          '        <h3 style="margin-top:0">Thiết lập Vật phẩm dùng 1 lần (!use &lt;tên&gt; &lt;stt_ô&gt;)</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Chọn vật phẩm</label><select id="c-code" name="item_code" required>${itemOptionsHtml}</select></div>`,
+          `          <div><label>Tác dụng</label><select id="c-type" name="effect_type">${consumableTypeOptionsHtml}</select></div>`,
+          '          <div><label>Giá trị (% kg nếu là tăng kg)</label><input type="number" id="c-val" name="effect_value" step="0.1" min="0" value="50" /></div>',
+          '          <div><label>Thời gian bảo vệ (giây, 0 = tới khi thu hoạch)</label><input type="number" id="c-dur" name="duration_seconds" min="0" value="0" /></div>',
+          "        </div>",
+          '        <div style="margin-top:10px"><label>Mô tả tác dụng</label><input id="c-desc" name="description" placeholder="vd: Bảo vệ ô ruộng không bị trộm đến khi thu hoạch" /></div>',
+          '        <div style="margin-top:12px"><label class="inline-check"><input type="checkbox" id="c-active" name="is_active" checked /> Đang kích hoạt</label></div>',
+          '        <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Lưu vật phẩm dùng 1 lần</button>',
+          "      </form>",
+          '      <div class="card"><h3 style="margin-top:0">Danh sách Vật phẩm dùng 1 lần</h3><div style="overflow-x:auto"><table><thead><tr><th>Vật phẩm</th><th>Tác dụng</th><th>Thông số</th><th>Trạng thái</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
+          consumableRowsHtml || '<tr><td colspan="6" style="color:#94a3b8">Chưa có vật phẩm dùng 1 lần nào.</td></tr>',
+          "      </tbody></table></div></div>",
           "    </div>",
           "  </div>",
           clientScript,

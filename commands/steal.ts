@@ -88,22 +88,47 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // Đọc trước mutations trên các ô ruộng của nạn nhân trước khi RPC steal_user_plots xử lý
-  const { data: preVictimPlots } = await supabase
+  // Đọc trước mutations & lá chắn bảo vệ trên các ô ruộng của nạn nhân trước khi RPC steal_user_plots xử lý
+  let { data: preVictimPlots, error: preVictimErr } = await supabase
     .from("discord_farm_plots")
-    .select("plot_index, mutations")
+    .select("plot_index, mutations, protected_until")
     .eq("discord_id", targetUser.id)
     .in("plot_index", slots);
 
+  if (preVictimErr) {
+    const fb = await supabase
+      .from("discord_farm_plots")
+      .select("plot_index, mutations")
+      .eq("discord_id", targetUser.id)
+      .in("plot_index", slots);
+    preVictimPlots = fb.data as typeof preVictimPlots;
+  }
+
   const victimPlotMutations = new Map<number, string[]>();
+  const protectedSlots: number[] = [];
+  const nowMs = Date.now();
   for (const row of (preVictimPlots ?? []) as Array<{
     plot_index: number;
     mutations?: string[] | null;
+    protected_until?: string | null;
   }>) {
+    if (
+      row.protected_until &&
+      new Date(row.protected_until).getTime() > nowMs
+    ) {
+      protectedSlots.push(Number(row.plot_index));
+    }
     const muts = extractMutationCodes({ mutations: row.mutations });
     if (muts.length > 0) {
       victimPlotMutations.set(Number(row.plot_index), muts);
     }
+  }
+
+  if (protectedSlots.length > 0) {
+    await message.reply(
+      `🛡️ Ô số **${protectedSlots.sort((a, b) => a - b).map((n) => `#${n}`).join(", ")}** trên vườn của **${targetUser.displayName}** đang có **lá chắn bảo vệ**, không thể trộm!`
+    );
+    return;
   }
 
   const { data, error } = await supabase.rpc("steal_user_plots", {

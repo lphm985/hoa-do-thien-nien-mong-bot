@@ -142,10 +142,10 @@ export async function execute(message: Message): Promise<void> {
     }
   }
 
-  // Đọc trước mutations & is_locked trên các ô ruộng trước khi RPC thu hoạch làm trống ô
+  // Đọc trước mutations, is_locked & kg_bonus_pct trên các ô ruộng trước khi RPC thu hoạch làm trống ô
   let prePlotsQuery = supabase
     .from("discord_farm_plots")
-    .select("plot_index, mutations, is_locked")
+    .select("plot_index, mutations, is_locked, kg_bonus_pct")
     .eq("discord_id", message.author.id)
     .not("seed_item_code", "is", null);
 
@@ -157,7 +157,7 @@ export async function execute(message: Message): Promise<void> {
   if (prePlotsErr) {
     let fallbackQuery = supabase
       .from("discord_farm_plots")
-      .select("plot_index, mutations")
+      .select("plot_index, mutations, is_locked")
       .eq("discord_id", message.author.id)
       .not("seed_item_code", "is", null);
     if (plotIndices && plotIndices.length > 0) {
@@ -168,6 +168,7 @@ export async function execute(message: Message): Promise<void> {
   }
 
   const plotMutationsMap = new Map<number, string[]>();
+  const plotKgBonusMap = new Map<number, number>();
   const lockedPlots: number[] = [];
   const unlockedPlantedPlots: number[] = [];
 
@@ -175,12 +176,17 @@ export async function execute(message: Message): Promise<void> {
     plot_index: number;
     mutations?: string[] | null;
     is_locked?: boolean | null;
+    kg_bonus_pct?: number | null;
   }>) {
     const idx = Number(row.plot_index);
     if (row.is_locked) {
       lockedPlots.push(idx);
     } else {
       unlockedPlantedPlots.push(idx);
+    }
+    const kgBonus = Math.max(0, Number(row.kg_bonus_pct ?? 0));
+    if (kgBonus > 0) {
+      plotKgBonusMap.set(idx, kgBonus);
     }
     const muts = extractMutationCodes({ mutations: row.mutations });
     if (muts.length > 0) {
@@ -240,10 +246,17 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  // Áp dụng buff tăng % cân nặng (kg) từ hiệu ứng ruộng nếu có
-  if (weightBonusPct > 0 && cropHarvests.length > 0) {
-    const mult = 1 + weightBonusPct / 100;
-    for (const crop of cropHarvests) {
+  // Áp dụng buff tăng % cân nặng (kg) từ hiệu ứng ruộng + vật phẩm dùng 1 lần trên từng ô
+  if (cropHarvests.length > 0) {
+    for (let i = 0; i < cropHarvests.length; i++) {
+      const crop = cropHarvests[i];
+      const plotIdx =
+        harvestedPlots.length === cropHarvests.length ? harvestedPlots[i] : -1;
+      const plotBonus = plotIdx >= 0 ? (plotKgBonusMap.get(plotIdx) ?? 0) : 0;
+      const totalKgPct = weightBonusPct + plotBonus;
+      if (totalKgPct <= 0) continue;
+
+      const mult = 1 + totalKgPct / 100;
       const oldWeight = Number(crop.weight_kg);
       const newWeight = Math.round(oldWeight * mult * 10) / 10;
       if (newWeight <= oldWeight) continue;
@@ -301,12 +314,16 @@ export async function execute(message: Message): Promise<void> {
 
   const { error: clearPlotMutErr } = await supabase
     .from("discord_farm_plots")
-    .update({ mutations: [] })
+    .update({ mutations: [], protected_until: null, kg_bonus_pct: 0 })
     .eq("discord_id", message.author.id)
     .in("plot_index", harvestedPlots);
 
   if (clearPlotMutErr) {
-    console.error("Lỗi làm trống mutations trên ô ruộng:", clearPlotMutErr);
+    await supabase
+      .from("discord_farm_plots")
+      .update({ mutations: [] })
+      .eq("discord_id", message.author.id)
+      .in("plot_index", harvestedPlots);
   }
 
   const mutMap = await getMutationMap();

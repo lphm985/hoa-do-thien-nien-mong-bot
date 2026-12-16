@@ -16,6 +16,10 @@ import {
   getMutationMap,
 } from "../mutations.js";
 import { formatSeedEffectLine, getSeedEffectsForItem } from "../seedEffects.js";
+import {
+  formatConsumableEffectLine,
+  getConsumableEffectsMap,
+} from "../consumables.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -381,11 +385,22 @@ export async function execute(message: Message): Promise<void> {
       });
     }
 
-    const seedEffects = await getSeedEffectsForItem(itemDef.code);
+    const [seedEffects, consMap] = await Promise.all([
+      getSeedEffectsForItem(itemDef.code),
+      getConsumableEffectsMap(),
+    ]);
     if (seedEffects.length > 0) {
       detailEmbed.addFields({
         name: "✨ Hiệu ứng khi trồng trên ruộng",
         value: seedEffects.map(formatSeedEffectLine).join("\n"),
+        inline: false,
+      });
+    }
+    const consDef = consMap.get(itemDef.code);
+    if (consDef) {
+      detailEmbed.addFields({
+        name: "🧪 Vật phẩm dùng 1 lần (!use)",
+        value: `${formatConsumableEffectLine(consDef)}\nCách dùng: \`!use ${itemDef.code} <stt_ô>\``,
         inline: false,
       });
     }

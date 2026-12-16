@@ -747,6 +747,14 @@ export async function execute(message: Message): Promise<void> {
   let growSec = Number(res.grow_seconds ?? 0);
   let speedNote = "";
 
+  if (plantedNums.length > 0) {
+    await supabase
+      .from("discord_farm_plots")
+      .update({ mutations: [], protected_until: null, kg_bonus_pct: 0 })
+      .eq("discord_id", message.author.id)
+      .in("plot_index", plantedNums);
+  }
+
   if (plantedNums.length > 0 && growSec > 0) {
     const userEffects = await getUserActiveSeedEffects(message.author.id);
     const speedPct = Math.min(80, Math.max(0, userEffects.totals.grow_speed_pct));
