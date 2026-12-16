@@ -221,61 +221,99 @@ export function startAdminAndHealthServer(): void {
               return;
             }
 
-            const { error: updErr } = await supabase
+            const { data: oldItemRow } = await supabase
               .from("discord_items")
-              .update({
-                code,
-                name,
-                rarity,
-                drop_rate: dropPercent / 100,
-                base_kg: baseKg,
-                description,
-                is_active: isActive,
-                updated_at: nowIso,
-              })
-              .eq("code", originalCode);
+              .select("*")
+              .eq("code", originalCode)
+              .maybeSingle();
 
-            if (updErr) {
-              saveError = updErr;
+            if (!oldItemRow) {
+              saveError = { message: `Không tìm thấy vật phẩm gốc ${originalCode}` };
             } else {
-              await Promise.all([
-                supabase
-                  .from("discord_crop_recipes")
-                  .update({ seed_item_code: code })
-                  .eq("seed_item_code", originalCode),
-                supabase
-                  .from("discord_crop_recipes")
-                  .update({ harvest_item_code: code })
-                  .eq("harvest_item_code", originalCode),
-                supabase
-                  .from("discord_gacha_packs")
-                  .update({ pack_item_code: code })
-                  .eq("pack_item_code", originalCode),
-                supabase
-                  .from("discord_gacha_pack_items")
-                  .update({ pack_item_code: code })
-                  .eq("pack_item_code", originalCode),
-                supabase
-                  .from("discord_gacha_pack_items")
-                  .update({ reward_item_code: code })
-                  .eq("reward_item_code", originalCode),
-                supabase
-                  .from("discord_seed_effects")
-                  .update({ seed_item_code: code })
-                  .eq("seed_item_code", originalCode),
-                supabase
-                  .from("discord_farm_plots")
-                  .update({ seed_item_code: code })
-                  .eq("seed_item_code", originalCode),
-                supabase
-                  .from("discord_user_items")
-                  .update({ item_code: code })
-                  .eq("item_code", originalCode),
-                supabase
-                  .from("discord_user_crops")
-                  .update({ item_code: code })
-                  .eq("item_code", originalCode),
-              ]);
+              const { error: insNewErr } = await supabase
+                .from("discord_items")
+                .insert({
+                  ...oldItemRow,
+                  code,
+                  name,
+                  rarity,
+                  drop_rate: dropPercent / 100,
+                  base_kg: baseKg,
+                  description,
+                  is_active: isActive,
+                  updated_at: nowIso,
+                });
+
+              if (insNewErr) {
+                saveError = insNewErr;
+              } else {
+                await Promise.all([
+                  supabase
+                    .from("discord_crop_recipes")
+                    .update({ seed_item_code: code })
+                    .eq("seed_item_code", originalCode),
+                  supabase
+                    .from("discord_crop_recipes")
+                    .update({ harvest_item_code: code })
+                    .eq("harvest_item_code", originalCode),
+                  supabase
+                    .from("discord_gacha_packs")
+                    .update({ pack_item_code: code })
+                    .eq("pack_item_code", originalCode),
+                  supabase
+                    .from("discord_gacha_pack_items")
+                    .update({ pack_item_code: code })
+                    .eq("pack_item_code", originalCode),
+                  supabase
+                    .from("discord_gacha_pack_items")
+                    .update({ reward_item_code: code })
+                    .eq("reward_item_code", originalCode),
+                  supabase
+                    .from("discord_seed_effects")
+                    .update({ seed_item_code: code })
+                    .eq("seed_item_code", originalCode),
+                  supabase
+                    .from("discord_farm_plots")
+                    .update({ seed_item_code: code })
+                    .eq("seed_item_code", originalCode),
+                  supabase
+                    .from("discord_user_items")
+                    .update({ item_code: code })
+                    .eq("item_code", originalCode),
+                  supabase
+                    .from("discord_user_crops")
+                    .update({ item_code: code })
+                    .eq("item_code", originalCode),
+                  supabase
+                    .from("discord_user_showcase")
+                    .update({ item_code: code })
+                    .eq("item_code", originalCode),
+                  supabase
+                    .from("discord_trade_offers")
+                    .update({ offer_item_code: code })
+                    .eq("offer_item_code", originalCode),
+                  supabase
+                    .from("discord_trade_offers")
+                    .update({ request_item_code: code })
+                    .eq("request_item_code", originalCode),
+                  supabase
+                    .from("discord_user_gacha_pity")
+                    .update({ pack_item_code: code })
+                    .eq("pack_item_code", originalCode),
+                  supabase
+                    .from("discord_user_plots")
+                    .update({ seed_item_code: code })
+                    .eq("seed_item_code", originalCode),
+                ]);
+
+                const { error: delOldErr } = await supabase
+                  .from("discord_items")
+                  .delete()
+                  .eq("code", originalCode);
+                if (delOldErr) {
+                  saveError = delOldErr;
+                }
+              }
             }
           } else {
             const { error: upsErr } = await supabase
@@ -353,6 +391,34 @@ export function startAdminAndHealthServer(): void {
               .from("discord_gacha_packs")
               .delete()
               .eq("pack_item_code", code),
+            supabase
+              .from("discord_farm_plots")
+              .update({ seed_item_code: null, planted_at: null, ready_at: null, mutations: [] })
+              .eq("seed_item_code", code),
+            supabase
+              .from("discord_user_items")
+              .delete()
+              .eq("item_code", code),
+            supabase
+              .from("discord_user_crops")
+              .delete()
+              .eq("item_code", code),
+            supabase
+              .from("discord_user_showcase")
+              .delete()
+              .eq("item_code", code),
+            supabase
+              .from("discord_trade_offers")
+              .delete()
+              .or(`offer_item_code.eq.${code},request_item_code.eq.${code}`),
+            supabase
+              .from("discord_user_gacha_pity")
+              .delete()
+              .eq("pack_item_code", code),
+            supabase
+              .from("discord_user_plots")
+              .update({ seed_item_code: null, planted_at: null, ready_at: null })
+              .eq("seed_item_code", code),
           ]);
 
           const { error: delErr } = await supabase
