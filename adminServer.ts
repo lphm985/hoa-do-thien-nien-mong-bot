@@ -2206,7 +2206,13 @@ export function startAdminAndHealthServer(): void {
             sensitivity: "base",
           })
         );
-        const recipes = recipesData ?? [];
+        const recipes = [...(recipesData ?? [])].sort((a, b) =>
+          String(a.seed_item_code).localeCompare(
+            String(b.seed_item_code),
+            "en",
+            { numeric: true, sensitivity: "base" }
+          )
+        );
         const gachaPacks = gachaPacksData ?? [];
         const gachaPackItems = gachaPackItemsData ?? [];
         const weathers = weathersData ?? [];
