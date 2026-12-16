@@ -173,6 +173,7 @@ export function startAdminAndHealthServer(): void {
             return;
           }
 
+          const originalCode = (form.get("original_code") ?? "").trim().toLowerCase();
           const code = (form.get("code") ?? "").trim().toLowerCase();
           const name = (form.get("name") ?? "")
             .normalize("NFC")
@@ -201,29 +202,108 @@ export function startAdminAndHealthServer(): void {
             return;
           }
 
-          const { error } = await supabase.from("discord_items").upsert(
-            {
-              code,
-              name,
-              rarity,
-              drop_rate: dropPercent / 100,
-              base_kg: baseKg,
-              description,
-              is_active: isActive,
-              updated_at: new Date().toISOString(),
-            },
-            { onConflict: "code" }
-          );
+          const nowIso = new Date().toISOString();
+          let saveError: { message: string } | null = null;
 
-          if (error) {
+          if (originalCode && originalCode !== code) {
+            const { data: dupRow } = await supabase
+              .from("discord_items")
+              .select("code")
+              .eq("code", code)
+              .maybeSingle();
+
+            if (dupRow) {
+              res.writeHead(409, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Mã mới <code>${escapeHtml(code)}</code> đã tồn tại, không thể đổi đè! <a href='javascript:history.back()'>Quay lại</a></h3>`
+              );
+              return;
+            }
+
+            const { error: updErr } = await supabase
+              .from("discord_items")
+              .update({
+                code,
+                name,
+                rarity,
+                drop_rate: dropPercent / 100,
+                base_kg: baseKg,
+                description,
+                is_active: isActive,
+                updated_at: nowIso,
+              })
+              .eq("code", originalCode);
+
+            if (updErr) {
+              saveError = updErr;
+            } else {
+              await Promise.all([
+                supabase
+                  .from("discord_crop_recipes")
+                  .update({ seed_item_code: code })
+                  .eq("seed_item_code", originalCode),
+                supabase
+                  .from("discord_crop_recipes")
+                  .update({ harvest_item_code: code })
+                  .eq("harvest_item_code", originalCode),
+                supabase
+                  .from("discord_gacha_packs")
+                  .update({ pack_item_code: code })
+                  .eq("pack_item_code", originalCode),
+                supabase
+                  .from("discord_gacha_pack_items")
+                  .update({ pack_item_code: code })
+                  .eq("pack_item_code", originalCode),
+                supabase
+                  .from("discord_gacha_pack_items")
+                  .update({ reward_item_code: code })
+                  .eq("reward_item_code", originalCode),
+                supabase
+                  .from("discord_seed_effects")
+                  .update({ seed_item_code: code })
+                  .eq("seed_item_code", originalCode),
+                supabase
+                  .from("discord_farm_plots")
+                  .update({ seed_item_code: code })
+                  .eq("seed_item_code", originalCode),
+                supabase
+                  .from("discord_user_items")
+                  .update({ item_code: code })
+                  .eq("item_code", originalCode),
+                supabase
+                  .from("discord_user_crops")
+                  .update({ item_code: code })
+                  .eq("item_code", originalCode),
+              ]);
+            }
+          } else {
+            const { error: upsErr } = await supabase
+              .from("discord_items")
+              .upsert(
+                {
+                  code,
+                  name,
+                  rarity,
+                  drop_rate: dropPercent / 100,
+                  base_kg: baseKg,
+                  description,
+                  is_active: isActive,
+                  updated_at: nowIso,
+                },
+                { onConflict: "code" }
+              );
+            saveError = upsErr;
+          }
+
+          if (saveError) {
             res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
             res.end(
-              `<h3>Lỗi lưu Supabase: ${escapeHtml(error.message)}</h3>`
+              `<h3>Lỗi lưu Supabase: ${escapeHtml(saveError.message)}</h3>`
             );
             return;
           }
 
-          await getActiveItems(true);
+          await Promise.all([getActiveItems(true), getSeedEffectsMap(true)]);
 
           res.writeHead(302, {
             Location: `/admin?pw=${encodeURIComponent(password)}&tab=items&saved=1`,
@@ -233,6 +313,71 @@ export function startAdminAndHealthServer(): void {
           console.error("Lỗi xử lý form admin:", err);
           res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
           res.end("Lỗi máy chủ khi lưu dữ liệu.");
+        }
+        return;
+      }
+
+      // 1B. Xóa vật phẩm (Tab 1)
+      if (req.method === "POST" && reqUrl.pathname === "/admin/delete-item") {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const code = (form.get("code") ?? "").trim().toLowerCase();
+          if (!code) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Thiếu mã vật phẩm cần xóa.");
+            return;
+          }
+
+          await Promise.all([
+            supabase
+              .from("discord_crop_recipes")
+              .delete()
+              .or(`seed_item_code.eq.${code},harvest_item_code.eq.${code}`),
+            supabase
+              .from("discord_seed_effects")
+              .delete()
+              .eq("seed_item_code", code),
+            supabase
+              .from("discord_gacha_pack_items")
+              .delete()
+              .or(`pack_item_code.eq.${code},reward_item_code.eq.${code}`),
+            supabase
+              .from("discord_gacha_packs")
+              .delete()
+              .eq("pack_item_code", code),
+          ]);
+
+          const { error: delErr } = await supabase
+            .from("discord_items")
+            .delete()
+            .eq("code", code);
+
+          if (delErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Không thể xóa vật phẩm <code>${escapeHtml(code)}</code>: ${escapeHtml(delErr.message)}</h3>`
+            );
+            return;
+          }
+
+          await Promise.all([getActiveItems(true), getSeedEffectsMap(true)]);
+
+          const msg = `Đã xóa vật phẩm ${code}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=items&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi xóa vật phẩm:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi xóa vật phẩm.");
         }
         return;
       }
@@ -1466,6 +1611,7 @@ export function startAdminAndHealthServer(): void {
             return;
           }
 
+          const originalCode = (form.get("original_code") ?? "").trim().toLowerCase();
           const code = (form.get("code") ?? "").trim().toLowerCase();
           const name = (form.get("name") ?? "").trim();
           const icon = (form.get("icon") ?? "🌤️").trim() || "🌤️";
@@ -1590,6 +1736,7 @@ export function startAdminAndHealthServer(): void {
             return;
           }
 
+          const originalCode = (form.get("original_code") ?? "").trim().toLowerCase();
           const code = (form.get("code") ?? "").trim().toLowerCase();
           const name = (form.get("name") ?? "").trim();
           const icon = (form.get("icon") ?? "✨").trim() || "✨";
@@ -2040,7 +2187,7 @@ export function startAdminAndHealthServer(): void {
               `  <td>${kgLabel}</td>`,
               `  <td>${item.is_active ? "Đang bật" : "Đã ẩn"}</td>`,
               `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(item.description ?? "")}</td>`,
-              "  <td>",
+              '  <td style="white-space:nowrap">',
               '    <button type="button" class="btn-edit"',
               `      data-code="${escapeHtml(item.code)}"`,
               `      data-name="${escapeHtml(item.name)}"`,
@@ -2050,6 +2197,11 @@ export function startAdminAndHealthServer(): void {
               `      data-desc="${escapeHtml(item.description ?? "")}"`,
               `      data-active="${item.is_active ? "1" : "0"}"`,
               '      onclick="editItem(this)">Sửa</button>',
+              '    <form method="POST" action="/admin/delete-item" style="display:inline;margin-left:4px" onsubmit="return confirm(\'Xóa vật phẩm này khỏi hệ thống (công thức & hiệu ứng liên quan cũng sẽ bị xóa)?\')">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="code" value="${escapeHtml(item.code)}" />`,
+              '      <button type="submit" style="background:#ef4444;color:#fff;font-weight:700;border:none;padding:6px 10px;border-radius:6px;cursor:pointer;font-size:13px">Xóa</button>',
+              "    </form>",
               "  </td>",
               "</tr>",
             ].join("\n");
@@ -2703,6 +2855,7 @@ export function startAdminAndHealthServer(): void {
           "}",
           "function editItem(btn) {",
           "  switchTab('items');",
+          "  document.getElementById('f-orig-code').value = btn.dataset.code || '';",
           "  document.getElementById('f-code').value = btn.dataset.code || '';",
           "  document.getElementById('f-name').value = btn.dataset.name || '';",
           "  document.getElementById('f-rarity').value = btn.dataset.rarity || 'Thường';",
@@ -2716,6 +2869,7 @@ export function startAdminAndHealthServer(): void {
           "}",
           "function resetItemForm() {",
           "  document.getElementById('item-form').reset();",
+          "  document.getElementById('f-orig-code').value = '';",
           "  document.getElementById('f-kg').value = '0';",
           "  document.getElementById('f-active').checked = true;",
           "  document.getElementById('item-form-title').textContent = 'Thêm mới hoặc Cập nhật vật phẩm';",
@@ -2867,6 +3021,7 @@ export function startAdminAndHealthServer(): void {
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
           '        <h3 id="item-form-title" style="margin-top:0">Thêm mới hoặc Cập nhật vật phẩm</h3>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <input type="hidden" id="f-orig-code" name="original_code" value="" />',
           '        <div class="grid">',
           '          <div><label>Mã vật phẩm (code)</label><input type="text" id="f-code" name="code" required /></div>',
           '          <div><label>Tên hiển thị</label><input type="text" id="f-name" name="name" required /></div>',
