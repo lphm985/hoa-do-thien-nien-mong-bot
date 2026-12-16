@@ -96,8 +96,15 @@ type JsonItemInput = {
   base_sell_price?: unknown;
   can_buy?: unknown;
   shop_buy_enabled?: unknown;
+  is_shop_buyable?: unknown;
   can_sell?: unknown;
   shop_sell_enabled?: unknown;
+  is_shop_sellable?: unknown;
+  harvest_code?: unknown;
+  harvest_item_code?: unknown;
+  harvest_qty?: unknown;
+  harvest_quantity?: unknown;
+  grow_seconds?: unknown;
   recipe?: JsonRecipeInput | null;
 };
 
@@ -594,14 +601,18 @@ export function startAdminAndHealthServer(): void {
                 ? Boolean(entry.can_buy)
                 : entry.shop_buy_enabled !== undefined
                   ? Boolean(entry.shop_buy_enabled)
-                  : buyPrice > 0;
+                  : entry.is_shop_buyable !== undefined
+                    ? Boolean(entry.is_shop_buyable)
+                    : buyPrice > 0;
 
             const canSell =
               entry.can_sell !== undefined
                 ? Boolean(entry.can_sell)
                 : entry.shop_sell_enabled !== undefined
                   ? Boolean(entry.shop_sell_enabled)
-                  : sellPrice > 0;
+                  : entry.is_shop_sellable !== undefined
+                    ? Boolean(entry.is_shop_sellable)
+                    : sellPrice > 0;
 
             itemsToUpsert.push({
               code,
@@ -619,30 +630,44 @@ export function startAdminAndHealthServer(): void {
               updated_at: nowIso,
             });
 
-            if (entry.recipe && typeof entry.recipe === "object") {
-              const r = entry.recipe;
-              const harvestCode = String(
-                r.harvest_code ?? r.harvest_item_code ?? ""
-              )
-                .trim()
-                .toLowerCase();
-              if (harvestCode) {
-                const qtyRaw = Number(r.quantity ?? r.harvest_quantity ?? 1);
-                const growRaw = Number(r.grow_seconds ?? 120);
-                recipesToUpsert.push({
-                  seed_item_code: code,
-                  harvest_item_code: harvestCode,
-                  harvest_quantity: Math.max(
-                    1,
-                    Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
-                  ),
-                  grow_seconds: Math.max(
-                    5,
-                    Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
-                  ),
-                  updated_at: nowIso,
-                });
-              }
+            const recipeObj =
+              entry.recipe && typeof entry.recipe === "object"
+                ? entry.recipe
+                : null;
+            const flatHarvestCode = String(
+              recipeObj?.harvest_code ??
+                recipeObj?.harvest_item_code ??
+                entry.harvest_item_code ??
+                entry.harvest_code ??
+                ""
+            )
+              .trim()
+              .toLowerCase();
+
+            if (flatHarvestCode) {
+              const qtyRaw = Number(
+                recipeObj?.quantity ??
+                  recipeObj?.harvest_quantity ??
+                  entry.harvest_qty ??
+                  entry.harvest_quantity ??
+                  1
+              );
+              const growRaw = Number(
+                recipeObj?.grow_seconds ?? entry.grow_seconds ?? 120
+              );
+              recipesToUpsert.push({
+                seed_item_code: code,
+                harvest_item_code: flatHarvestCode,
+                harvest_quantity: Math.max(
+                  1,
+                  Number.isNaN(qtyRaw) ? 1 : Math.floor(qtyRaw)
+                ),
+                grow_seconds: Math.max(
+                  5,
+                  Number.isNaN(growRaw) ? 120 : Math.floor(growRaw)
+                ),
+                updated_at: nowIso,
+              });
             }
           }
 
