@@ -15,6 +15,7 @@ import {
   formatMutationBadges,
   getMutationMap,
 } from "../mutations.js";
+import { formatSeedEffectLine, getSeedEffectsForItem } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -376,6 +377,15 @@ export async function execute(message: Message): Promise<void> {
       detailEmbed.addFields({
         name: "Nguồn gốc nông sản",
         value: `Thu hoạch từ hạt giống ${formatItemName(seedDef?.name ?? harvestRecipe.seed_item_code, seedDef?.rarity)} (**x${harvestRecipe.harvest_quantity}**/ô, mất **${harvestRecipe.grow_seconds}s** lớn).`,
+        inline: false,
+      });
+    }
+
+    const seedEffects = await getSeedEffectsForItem(itemDef.code);
+    if (seedEffects.length > 0) {
+      detailEmbed.addFields({
+        name: "✨ Hiệu ứng khi trồng trên ruộng",
+        value: seedEffects.map(formatSeedEffectLine).join("\n"),
         inline: false,
       });
     }

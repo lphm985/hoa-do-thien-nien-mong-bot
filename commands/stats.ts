@@ -1,5 +1,6 @@
 import { EmbedBuilder, type Message } from "discord.js";
 import type { CommandMeta } from "../commandLoader.js";
+import { getUserActiveSeedEffects } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 import { buildShowcaseLines, getUserMaxShowcaseSlots } from "./showcase.js";
 
@@ -23,6 +24,7 @@ export async function execute(message: Message): Promise<void> {
     { data: userPlots },
     showcaseLines,
     maxShowcaseSlots,
+    userEffects,
   ] = await Promise.all([
     supabase
       .from("discord_pray_stats")
@@ -49,6 +51,7 @@ export async function execute(message: Message): Promise<void> {
       .eq("discord_id", targetUser.id),
     buildShowcaseLines(targetUser.id),
     getUserMaxShowcaseSlots(targetUser.id),
+    getUserActiveSeedEffects(targetUser.id),
   ]);
 
   const points = Number(prayRow?.pray_points ?? 0);
@@ -117,7 +120,16 @@ export async function execute(message: Message): Promise<void> {
             ? showcaseLines.join("\n").slice(0, 1020)
             : "*Chưa trưng bày vật phẩm nào. Dùng `!showcase <ID_6_số>` để cất đồ xịn!*",
         inline: false,
-      }
+      },
+      ...(userEffects.activeLines.length > 0
+        ? [
+            {
+              name: "✨ Hiệu ứng ruộng đang kích hoạt",
+              value: userEffects.activeLines.join(" • "),
+              inline: false,
+            },
+          ]
+        : [])
     )
     .setFooter({
       text: "Xem mã ID 6 số của cây trong !bag info <tên cây>",

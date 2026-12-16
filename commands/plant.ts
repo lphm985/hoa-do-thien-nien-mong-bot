@@ -6,6 +6,7 @@ import {
   formatMutationBadges,
   getMutationMap,
 } from "../mutations.js";
+import { getUserActiveSeedEffects } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -189,9 +190,10 @@ export async function execute(message: Message): Promise<void> {
 
   // 1. !plant -> Lưới icon mỗi hàng 10 ô
   if (!rawArgs) {
-    const { unlockedPlots, plotsMap } = await getUserFarmState(
-      message.author.id
-    );
+    const [{ unlockedPlots, plotsMap }, userEffects] = await Promise.all([
+      getUserFarmState(message.author.id),
+      getUserActiveSeedEffects(message.author.id),
+    ]);
 
     const gridLines: string[] = [];
     for (let rowStart = 1; rowStart <= MAX_PLOTS; rowStart += ICONS_PER_ROW) {
@@ -244,7 +246,17 @@ export async function execute(message: Message): Promise<void> {
           "• Gieo hạt: `!plant <stt> <hạt_giống>` (vd: `!plant 1-3,5 thanh thuy hat`)\n" +
           "• Thu hoạch: `!harvest` hoặc `!harvest 1-3,5`",
         inline: false,
-      })
+      });
+
+    if (userEffects.activeLines.length > 0) {
+      embed.addFields({
+        name: "✨ Hiệu ứng ruộng đang kích hoạt",
+        value: userEffects.activeLines.join(" • "),
+        inline: false,
+      });
+    }
+
+    embed
       .setFooter({ text: footerHint })
       .setTimestamp();
 
@@ -729,13 +741,31 @@ export async function execute(message: Message): Promise<void> {
     return;
   }
 
-  const plantedList = (res.planted ?? []).map((n) => `#${n}`).join(", ");
+  const plantedNums = res.planted ?? [];
+  const plantedList = plantedNums.map((n) => `#${n}`).join(", ");
   const skippedList = (res.skipped ?? []).join(", ");
-  const growSec = Number(res.grow_seconds ?? 0);
+  let growSec = Number(res.grow_seconds ?? 0);
+  let speedNote = "";
+
+  if (plantedNums.length > 0 && growSec > 0) {
+    const userEffects = await getUserActiveSeedEffects(message.author.id);
+    const speedPct = Math.min(80, Math.max(0, userEffects.totals.grow_speed_pct));
+    if (speedPct > 0) {
+      const reducedSec = Math.max(5, Math.round(growSec * (1 - speedPct / 100)));
+      const newReadyAt = new Date(Date.now() + reducedSec * 1000).toISOString();
+      await supabase
+        .from("discord_farm_plots")
+        .update({ ready_at: newReadyAt })
+        .eq("discord_id", message.author.id)
+        .in("plot_index", plantedNums);
+      growSec = reducedSec;
+      speedNote = ` *(⚡ -${speedPct}% thời gian từ buff ruộng)*`;
+    }
+  }
 
   let replyText =
     `🌱 Đã gieo **${seedDef.name}** lên các ô: **${plantedList || "—"}**` +
-    (growSec > 0 ? ` (chín sau **${formatDuration(growSec)}**)` : "") +
+    (growSec > 0 ? ` (chín sau **${formatDuration(growSec)}**)${speedNote}` : "") +
     `\nSố hạt còn lại trong túi: **${res.remaining_seeds ?? 0}**.`;
 
   if (skippedList) {

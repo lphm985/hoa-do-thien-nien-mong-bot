@@ -3,6 +3,14 @@ import { URLSearchParams } from "node:url";
 import { supabase } from "./supabase.js";
 import { getActiveItems, getRarityDot, normalizeRarity } from "./items.js";
 import { getMutationMap, runWeatherTickNow } from "./mutations.js";
+import {
+  getAllSeedEffectsRaw,
+  getSeedEffectsMap,
+  SEED_EFFECT_META,
+  STACK_MODE_LABELS,
+  type SeedEffectType,
+  type SeedEffectStackMode,
+} from "./seedEffects.js";
 import { getShopSnapshot } from "./shopPricing.js";
 import { attachWebAppWebSocket, handleWebAppRequest } from "./webApp.js";
 
@@ -1712,6 +1720,161 @@ export function startAdminAndHealthServer(): void {
         return;
       }
 
+      // 9G. Lưu hàng loạt Hiệu ứng Hạt giống (Tab 7)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-seed-effects-batch"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const seedItemCode = (form.get("seed_item_code") ?? "").trim();
+          const rowsRaw = form.get("rows_json") ?? "[]";
+          if (!seedItemCode) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Vui lòng chọn hạt giống.");
+            return;
+          }
+
+          const rows = JSON.parse(rowsRaw) as Array<{
+            effect_type: string;
+            effect_value: number;
+            stack_mode: string;
+            max_total_value: number;
+            require_mature: boolean;
+            is_active: boolean;
+            description?: string;
+          }>;
+
+          const { error: delErr } = await supabase
+            .from("discord_seed_effects")
+            .delete()
+            .eq("seed_item_code", seedItemCode);
+
+          if (delErr) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu hiệu ứng hạt giống: ${escapeHtml(delErr.message)}</h3>`
+            );
+            return;
+          }
+
+          const toInsert = rows
+            .filter((r) => Number(r.effect_value ?? 0) > 0)
+            .map((r) => ({
+              seed_item_code: seedItemCode,
+              effect_type: String(r.effect_type ?? "sell_bonus_pct"),
+              effect_value: Math.max(0, Number(r.effect_value ?? 0)),
+              stack_mode: String(r.stack_mode ?? "unique"),
+              max_total_value: Math.max(0, Number(r.max_total_value ?? 0)),
+              require_mature: Boolean(r.require_mature),
+              is_active: r.is_active !== false,
+              description: String(r.description ?? "").trim(),
+            }));
+
+          if (toInsert.length > 0) {
+            const { error: insErr } = await supabase
+              .from("discord_seed_effects")
+              .insert(toInsert);
+            if (insErr) {
+              res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+              res.end(
+                `<h3>Lỗi thêm hiệu ứng hạt giống: ${escapeHtml(insErr.message)}</h3>`
+              );
+              return;
+            }
+          }
+
+          await getSeedEffectsMap(true);
+
+          const msg = `Đã lưu ${toInsert.length} hiệu ứng cho hạt giống ${seedItemCode}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=effects&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu batch hiệu ứng hạt giống:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu hiệu ứng hạt giống.");
+        }
+        return;
+      }
+
+      // 9H. Thêm 1 hiệu ứng mới cho hạt giống (Tab 7)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/add-seed-effect"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(403, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Sai mật khẩu quản trị.");
+            return;
+          }
+
+          const seedItemCode = (form.get("seed_item_code") ?? "").trim();
+          const effectType = (form.get("effect_type") ?? "sell_bonus_pct").trim();
+          const effectValue = Math.max(
+            0,
+            Number.parseFloat(form.get("effect_value") ?? "10") || 0
+          );
+          const stackMode = (form.get("stack_mode") ?? "unique").trim();
+          const maxTotalValue = Math.max(
+            0,
+            Number.parseFloat(form.get("max_total_value") ?? "0") || 0
+          );
+          const requireMature = form.get("require_mature") === "1";
+          const isActive = form.get("is_active") === "1";
+          const description = (form.get("description") ?? "").trim();
+
+          if (!seedItemCode || effectValue <= 0) {
+            res.writeHead(400, { "Content-Type": "text/plain; charset=utf-8" });
+            res.end("Hạt giống và giá trị (%) phải hợp lệ.");
+            return;
+          }
+
+          const { error } = await supabase.from("discord_seed_effects").insert({
+            seed_item_code: seedItemCode,
+            effect_type: effectType,
+            effect_value: effectValue,
+            stack_mode: stackMode,
+            max_total_value: maxTotalValue,
+            require_mature: requireMature,
+            is_active: isActive,
+            description,
+          });
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi thêm hiệu ứng hạt giống: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          await getSeedEffectsMap(true);
+
+          const msg = `Đã thêm hiệu ứng cho hạt giống ${seedItemCode}!`;
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=effects&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi thêm hiệu ứng hạt giống:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi thêm hiệu ứng hạt giống.");
+        }
+        return;
+      }
+
       // 10. Giao diện trang quản trị /admin
       if (req.method === "GET" && reqUrl.pathname === "/admin") {
         const pw = reqUrl.searchParams.get("pw") ?? "";
@@ -1729,7 +1892,9 @@ export function startAdminAndHealthServer(): void {
                   ? "gacha"
                   : tabParam === "weather"
                     ? "weather"
-                    : "items";
+                    : tabParam === "effects"
+                      ? "effects"
+                      : "items";
 
         if (!checkPassword(pw)) {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -1748,6 +1913,7 @@ export function startAdminAndHealthServer(): void {
           { data: weathersData },
           { data: mutationsData },
           { data: weatherMutationsData },
+          allSeedEffects,
         ] = await Promise.all([
           supabase
             .from("discord_items")
@@ -1792,6 +1958,7 @@ export function startAdminAndHealthServer(): void {
             .from("discord_weather_mutations")
             .select("*")
             .order("weather_code", { ascending: true }),
+          getAllSeedEffectsRaw(),
         ]);
 
         const items = itemsData ?? [];
@@ -2186,6 +2353,90 @@ export function startAdminAndHealthServer(): void {
           })
           .join("\n");
 
+        const seedCodesSet = new Set<string>(
+          recipes.map((r) => String(r.seed_item_code))
+        );
+        for (const eff of allSeedEffects) {
+          seedCodesSet.add(eff.seed_item_code);
+        }
+        const seedOptionsHtml = Array.from(seedCodesSet)
+          .sort((a, b) => a.localeCompare(b))
+          .map((code) => {
+            const label = itemNameMap.get(code)
+              ? `${itemNameMap.get(code)} (${code})`
+              : code;
+            return `<option value="${escapeHtml(code)}">${escapeHtml(label)}</option>`;
+          })
+          .join("");
+
+        const buildEffectTypeOptions = (selected: SeedEffectType) =>
+          (Object.keys(SEED_EFFECT_META) as SeedEffectType[])
+            .map((k) => {
+              const m = SEED_EFFECT_META[k];
+              return `<option value="${k}" ${k === selected ? "selected" : ""}>${m.icon} ${escapeHtml(m.label)}</option>`;
+            })
+            .join("");
+
+        const buildStackModeOptions = (selected: SeedEffectStackMode) =>
+          (Object.keys(STACK_MODE_LABELS) as SeedEffectStackMode[])
+            .map(
+              (k) =>
+                `<option value="${k}" ${k === selected ? "selected" : ""}>${escapeHtml(STACK_MODE_LABELS[k])}</option>`
+            )
+            .join("");
+
+        const effectsBySeed = new Map<string, typeof allSeedEffects>();
+        for (const eff of allSeedEffects) {
+          const arr = effectsBySeed.get(eff.seed_item_code) ?? [];
+          arr.push(eff);
+          effectsBySeed.set(eff.seed_item_code, arr);
+        }
+
+        const seedEffectAccordionsHtml = Array.from(effectsBySeed.entries())
+          .map(([seedCode, effList]) => {
+            const seedLabel = itemNameMap.get(seedCode) ?? seedCode;
+            const rowsHtml = effList
+              .map((eff) =>
+                [
+                  "<tr>",
+                  `  <td><select class="se-type">${buildEffectTypeOptions(eff.effect_type)}</select></td>`,
+                  `  <td style="width:90px"><input type="number" class="se-val" step="0.1" min="0.1" value="${eff.effect_value}" /></td>`,
+                  `  <td><select class="se-mode">${buildStackModeOptions(eff.stack_mode)}</select></td>`,
+                  `  <td style="width:90px"><input type="number" class="se-cap" step="0.1" min="0" value="${eff.max_total_value}" title="0 = không giới hạn" /></td>`,
+                  `  <td style="width:85px;text-align:center"><input type="checkbox" class="se-mature" style="width:auto" ${eff.require_mature ? "checked" : ""} /></td>`,
+                  `  <td style="width:65px;text-align:center"><input type="checkbox" class="se-active" style="width:auto" ${eff.is_active ? "checked" : ""} /></td>`,
+                  `  <td><input type="text" class="se-desc" value="${escapeHtml(eff.description)}" placeholder="Mô tả..." /></td>`,
+                  '  <td style="width:64px"><button type="button" class="btn-del-row" onclick="removeBatchRow(this)">Xóa</button></td>',
+                  "</tr>",
+                ].join("\n")
+              )
+              .join("\n");
+
+            return [
+              '<details class="acc-item" open>',
+              '  <summary class="acc-summary">',
+              `    <span>🌱 <strong>${escapeHtml(seedLabel)}</strong> <code style="color:#94a3b8">${escapeHtml(seedCode)}</code></span>`,
+              `    <span style="color:#94a3b8;font-size:13px">${effList.length} hiệu ứng</span>`,
+              "  </summary>",
+              '  <div class="acc-body">',
+              '    <form method="POST" action="/admin/save-seed-effects-batch" onsubmit="return submitSeedEffectBatch(this)">',
+              `      <input type="hidden" name="password" value="${pwAttr}" />`,
+              `      <input type="hidden" name="seed_item_code" value="${escapeHtml(seedCode)}" />`,
+              '      <input type="hidden" name="rows_json" class="batch-rows-json" />',
+              '      <div style="overflow-x:auto"><table><thead><tr><th>Loại hiệu ứng</th><th>Giá trị (%)</th><th>Cộng dồn</th><th>Trần tối đa (%)</th><th>Khi chín</th><th>Bật</th><th>Mô tả</th><th>Xóa</th></tr></thead><tbody class="batch-tbody">',
+              rowsHtml,
+              "      </tbody></table></div>",
+              '      <div style="margin-top:12px;display:flex;gap:10px;flex-wrap:wrap">',
+              '        <button type="button" class="btn-add-row" onclick="addSeedEffectRow(this)">+ Thêm hiệu ứng</button>',
+              '        <button type="submit" class="btn-submit" style="margin-top:0;background:#10b981;color:#fff">💾 Lưu tất cả thay đổi</button>',
+              "      </div>",
+              "    </form>",
+              "  </div>",
+              "</details>",
+            ].join("\n");
+          })
+          .join("\n");
+
         const noticeText = customMsg
           ? escapeHtml(customMsg)
           : "Đã lưu dữ liệu và cập nhật hệ thống thành công!";
@@ -2264,7 +2515,7 @@ export function startAdminAndHealthServer(): void {
         const clientScript = [
           "<script>",
           "function switchTab(tab) {",
-          "  ['items', 'recipes', 'shop', 'import', 'gacha', 'weather'].forEach(function(t) {",
+          "  ['items', 'recipes', 'shop', 'import', 'gacha', 'weather', 'effects'].forEach(function(t) {",
           "    document.getElementById('panel-' + t).classList.toggle('active', t === tab);",
           "    document.getElementById('btn-tab-' + t).classList.toggle('active', t === tab);",
           "  });",
@@ -2330,6 +2581,38 @@ export function startAdminAndHealthServer(): void {
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
           "  return true;",
           "}",
+          "function addSeedEffectRow(btn) {",
+          "  var form = btn.closest('form');",
+          "  var tbody = form.querySelector('.batch-tbody');",
+          "  var typeTpl = document.getElementById('tpl-eff-types').innerHTML;",
+          "  var modeTpl = document.getElementById('tpl-eff-modes').innerHTML;",
+          "  var tr = document.createElement('tr');",
+          "  tr.innerHTML = '<td><select class=\"se-type\">' + typeTpl + '</select></td>' +",
+          "    '<td style=\"width:90px\"><input type=\"number\" class=\"se-val\" step=\"0.1\" min=\"0.1\" value=\"10\" /></td>' +",
+          "    '<td><select class=\"se-mode\">' + modeTpl + '</select></td>' +",
+          "    '<td style=\"width:90px\"><input type=\"number\" class=\"se-cap\" step=\"0.1\" min=\"0\" value=\"0\" /></td>' +",
+          "    '<td style=\"width:85px;text-align:center\"><input type=\"checkbox\" class=\"se-mature\" style=\"width:auto\" /></td>' +",
+          "    '<td style=\"width:65px;text-align:center\"><input type=\"checkbox\" class=\"se-active\" style=\"width:auto\" checked /></td>' +",
+          "    '<td><input type=\"text\" class=\"se-desc\" placeholder=\"Mô tả...\" /></td>' +",
+          "    '<td style=\"width:64px\"><button type=\"button\" class=\"btn-del-row\" onclick=\"removeBatchRow(this)\">Xóa</button></td>';",
+          "  tbody.appendChild(tr);",
+          "}",
+          "function submitSeedEffectBatch(form) {",
+          "  var rows = [];",
+          "  form.querySelectorAll('.batch-tbody tr').forEach(function(tr) {",
+          "    rows.push({",
+          "      effect_type: tr.querySelector('.se-type').value,",
+          "      effect_value: parseFloat(tr.querySelector('.se-val').value || '0') || 0,",
+          "      stack_mode: tr.querySelector('.se-mode').value,",
+          "      max_total_value: parseFloat(tr.querySelector('.se-cap').value || '0') || 0,",
+          "      require_mature: tr.querySelector('.se-mature').checked,",
+          "      is_active: tr.querySelector('.se-active').checked,",
+          "      description: tr.querySelector('.se-desc').value || ''",
+          "    });",
+          "  });",
+          "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
+          "  return true;",
+          "}",
           "function addWeatherMutRow(btn) {",
           "  var form = btn.closest('form');",
           "  var tbody = form.querySelector('.batch-tbody');",
@@ -2349,6 +2632,38 @@ export function startAdminAndHealthServer(): void {
           "      mutation_code: tr.querySelector('.wm-mut').value,",
           "      weight: parseInt(tr.querySelector('.wm-weight').value || '10', 10) || 0,",
           "      is_active: tr.querySelector('.wm-active').checked",
+          "    });",
+          "  });",
+          "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
+          "  return true;",
+          "}",
+          "function addSeedEffectRow(btn) {",
+          "  var form = btn.closest('form');",
+          "  var tbody = form.querySelector('.batch-tbody');",
+          "  var typeTpl = document.getElementById('tpl-eff-types').innerHTML;",
+          "  var modeTpl = document.getElementById('tpl-eff-modes').innerHTML;",
+          "  var tr = document.createElement('tr');",
+          "  tr.innerHTML = '<td><select class=\"se-type\">' + typeTpl + '</select></td>' +",
+          "    '<td style=\"width:90px\"><input type=\"number\" class=\"se-val\" step=\"0.1\" min=\"0.1\" value=\"10\" /></td>' +",
+          "    '<td><select class=\"se-mode\">' + modeTpl + '</select></td>' +",
+          "    '<td style=\"width:90px\"><input type=\"number\" class=\"se-cap\" step=\"0.1\" min=\"0\" value=\"0\" /></td>' +",
+          "    '<td style=\"width:85px;text-align:center\"><input type=\"checkbox\" class=\"se-mature\" style=\"width:auto\" /></td>' +",
+          "    '<td style=\"width:65px;text-align:center\"><input type=\"checkbox\" class=\"se-active\" style=\"width:auto\" checked /></td>' +",
+          "    '<td><input type=\"text\" class=\"se-desc\" placeholder=\"Mô tả...\" /></td>' +",
+          "    '<td style=\"width:64px\"><button type=\"button\" class=\"btn-del-row\" onclick=\"removeBatchRow(this)\">Xóa</button></td>';",
+          "  tbody.appendChild(tr);",
+          "}",
+          "function submitSeedEffectBatch(form) {",
+          "  var rows = [];",
+          "  form.querySelectorAll('.batch-tbody tr').forEach(function(tr) {",
+          "    rows.push({",
+          "      effect_type: tr.querySelector('.se-type').value,",
+          "      effect_value: parseFloat(tr.querySelector('.se-val').value || '0') || 0,",
+          "      stack_mode: tr.querySelector('.se-mode').value,",
+          "      max_total_value: parseFloat(tr.querySelector('.se-cap').value || '0') || 0,",
+          "      require_mature: tr.querySelector('.se-mature').checked,",
+          "      is_active: tr.querySelector('.se-active').checked,",
+          "      description: tr.querySelector('.se-desc').value || ''",
           "    });",
           "  });",
           "  form.querySelector('.batch-rows-json').value = JSON.stringify(rows);",
@@ -2514,6 +2829,7 @@ export function startAdminAndHealthServer(): void {
           `      <button type="button" id="btn-tab-import" class="tab-btn ${activeTab === "import" ? "active" : ""}" onclick="switchTab('import')">4. Nhập JSON</button>`,
           `      <button type="button" id="btn-tab-gacha" class="tab-btn ${activeTab === "gacha" ? "active" : ""}" onclick="switchTab('gacha')">5. Túi Hạt &amp; Mở rộng (${gachaPacks.length})</button>`,
           `      <button type="button" id="btn-tab-weather" class="tab-btn ${activeTab === "weather" ? "active" : ""}" onclick="switchTab('weather')">6. Thời tiết &amp; Đột biến (${weathers.length})</button>`,
+      `      <button type="button" id="btn-tab-effects" class="tab-btn ${activeTab === "effects" ? "active" : ""}" onclick="switchTab('effects')">7. Hiệu ứng Hạt (${effectsBySeed.size})</button>`,
           "    </div>",
           `    <div id="panel-items" class="tab-panel ${activeTab === "items" ? "active" : ""}">`,
           '      <form id="item-form" class="card" method="POST" action="/admin/save">',
@@ -2692,6 +3008,28 @@ export function startAdminAndHealthServer(): void {
           '      <div class="card"><h3 style="margin-top:0">Danh sách Đột biến (discord_mutations)</h3><div style="overflow-x:auto"><table><thead><tr><th>Đột biến</th><th>Hệ số cộng giá</th><th>Max/cây</th><th>Mô tả</th><th>Thao tác</th></tr></thead><tbody>',
           mutationRowsHtml || '<tr><td colspan="5" style="color:#94a3b8">Chưa có đột biến nào.</td></tr>',
           "      </tbody></table></div></div>",
+          "    </div>",
+          `    <div id="panel-effects" class="tab-panel ${activeTab === "effects" ? "active" : ""}">`,
+          '      <form class="card" method="POST" action="/admin/add-seed-effect">',
+          '        <h3 style="margin-top:0">Thêm Hiệu ứng cho Hạt giống trồng trên ruộng</h3>',
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Chọn hạt giống</label><select name="seed_item_code" required>${seedOptionsHtml || '<option value="">Chưa có công thức hạt giống</option>'}</select></div>`,
+          `          <div><label>Loại hiệu ứng</label><select name="effect_type">${buildEffectTypeOptions("sell_bonus_pct")}</select></div>`,
+          '          <div><label>Giá trị (%)</label><input type="number" name="effect_value" step="0.1" min="0.1" value="15" required /></div>',
+          `          <div><label>Chế độ cộng dồn</label><select name="stack_mode">${buildStackModeOptions("unique")}</select></div>`,
+          '          <div><label>Trần tối đa (%, 0 = không giới hạn)</label><input type="number" name="max_total_value" step="0.1" min="0" value="0" /></div>',
+          '          <div style="display:flex;flex-direction:column;justify-content:flex-end;gap:6px;padding-bottom:6px"><label class="inline-check" style="margin:0"><input type="checkbox" name="require_mature" value="1" /> Chỉ kích hoạt khi cây đã chín</label><label class="inline-check" style="margin:0"><input type="checkbox" name="is_active" value="1" checked /> Đang bật</label></div>',
+          "        </div>",
+          '        <div style="margin-top:10px"><label>Mô tả hiệu ứng (tùy chọn)</label><input name="description" placeholder="vd: Tăng giá bán nông sản cho chủ vườn" /></div>',
+          '        <button type="submit" class="btn-submit">➕ Thêm hiệu ứng</button>',
+          "      </form>",
+          '      <div class="card">',
+          '        <h3 style="margin-top:0">Danh sách Hạt giống có Hiệu ứng (chỉnh nhiều dòng rồi lưu)</h3>',
+          `        <template id="tpl-eff-types">${buildEffectTypeOptions("sell_bonus_pct")}</template>`,
+          `        <template id="tpl-eff-modes">${buildStackModeOptions("unique")}</template>`,
+          seedEffectAccordionsHtml || '<p style="color:#94a3b8;margin:0">Chưa có hạt giống nào được gắn hiệu ứng. Hãy thêm ở form phía trên!</p>',
+          "      </div>",
           "    </div>",
           "  </div>",
           clientScript,

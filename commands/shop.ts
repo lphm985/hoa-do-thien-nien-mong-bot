@@ -15,6 +15,7 @@ import {
   getMutationMap,
 } from "../mutations.js";
 import { getShopSnapshot } from "../shopPricing.js";
+import { getUserActiveSeedEffects } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -794,12 +795,17 @@ async function handleSellCommand(
     return;
   }
 
-  const [snapshot, itemMap] = await Promise.all([
+  const [snapshot, itemMap, userEffects] = await Promise.all([
     getShopSnapshot(),
     fetchAllItemsMap(),
+    getUserActiveSeedEffects(message.author.id),
   ]);
   const snapMap = new Map(snapshot.items.map((s) => [s.code, s]));
   const mutMap = await getMutationMap();
+  const sellBonusPct = Math.max(0, userEffects.totals.sell_bonus_pct);
+  const sellBonusMult = 1 + sellBonusPct / 100;
+  const sellBuffTag =
+    sellBonusPct > 0 ? ` *(+💰${sellBonusPct}% buff ruộng)*` : "";
 
   // Trường hợp 1: Bán toàn bộ nông sản trong kho (!shop sell all)
   if (/^(all|tatca|het)$/i.test(rawSellArgs.trim())) {
@@ -850,7 +856,7 @@ async function handleSellCommand(
       );
       const unitEarned = Math.max(
         1,
-        Math.round(baseSellPrice * (wKg / baseKg) * mutMult)
+        Math.round(baseSellPrice * (wKg / baseKg) * mutMult * sellBonusMult)
       );
 
       const ded = await deductCropFromBag(message.author.id, crop, qty);
@@ -882,7 +888,7 @@ async function handleSellCommand(
     const roundedKg = Math.round(totalKgSold * 10) / 10;
     await message.reply(
       `💰 Đã bán toàn bộ **${totalSoldCount}** nông sản (tổng \`${roundedKg}kg\`) ` +
-        `nhận **+${totalEarned}** điểm (tổng điểm: **${newPoints}**).`
+        `nhận **+${totalEarned}** điểm${sellBuffTag} (tổng điểm: **${newPoints}**).`
     );
     return;
   }
@@ -953,7 +959,7 @@ async function handleSellCommand(
     );
     const earned = Math.max(
       1,
-      Math.round(baseSellPrice * (weightKg / baseKg) * mutMult)
+      Math.round(baseSellPrice * (weightKg / baseKg) * mutMult * sellBonusMult)
     );
 
     const curPoints = await getUserPoints(message.author.id);
@@ -962,7 +968,7 @@ async function handleSellCommand(
 
     await message.reply(
       `💰 Đã bán \`${weightKg}kg\` ${formatItemName(itemDef?.name ?? crop.item_code, itemDef?.rarity)} (\`#${displayId}\`) ` +
-        `nhận **+${earned}** điểm (tổng điểm: **${newPoints}**).`
+        `nhận **+${earned}** điểm${sellBuffTag} (tổng điểm: **${newPoints}**).`
     );
     return;
   }
@@ -1069,7 +1075,7 @@ async function handleSellCommand(
       );
       const unitEarned = Math.max(
         1,
-        Math.round(sellPrice * (wKg / baseKg) * mutMult)
+        Math.round(sellPrice * (wKg / baseKg) * mutMult * sellBonusMult)
       );
 
       const ded = await deductCropFromBag(message.author.id, crop, take);
@@ -1098,7 +1104,7 @@ async function handleSellCommand(
     const roundedKg = Math.round(totalKgSold * 10) / 10;
     await message.reply(
       `💰 Đã bán \`x${actualSoldCount}\` ${formatItemName(found.name, found.rarity)} (tổng \`${roundedKg}kg\`) ` +
-        `nhận **+${totalEarned}** điểm (tổng điểm: **${newPoints}**).`
+        `nhận **+${totalEarned}** điểm${sellBuffTag} (tổng điểm: **${newPoints}**).`
     );
     return;
   }

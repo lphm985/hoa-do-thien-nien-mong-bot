@@ -6,6 +6,7 @@ import {
   formatMutationBadges,
   getMutationMap,
 } from "../mutations.js";
+import { getUserActiveSeedEffects } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 
 export const commandInfo: CommandMeta = {
@@ -208,6 +209,14 @@ export async function execute(message: Message): Promise<void> {
     }
   }
 
+  const userEffectsBeforeHarvest = await getUserActiveSeedEffects(
+    message.author.id
+  );
+  const weightBonusPct = Math.max(
+    0,
+    userEffectsBeforeHarvest.totals.weight_bonus_pct
+  );
+
   const { data, error } = await supabase.rpc("harvest_farm_plots", {
     p_discord_id: message.author.id,
     p_plot_indices: plotIndices,
@@ -229,6 +238,34 @@ export async function execute(message: Message): Promise<void> {
       "Hiện chưa có ô ruộng nào chín để thu hoạch! Gõ `!plant` để xem thời gian còn lại nhé."
     );
     return;
+  }
+
+  // Áp dụng buff tăng % cân nặng (kg) từ hiệu ứng ruộng nếu có
+  if (weightBonusPct > 0 && cropHarvests.length > 0) {
+    const mult = 1 + weightBonusPct / 100;
+    for (const crop of cropHarvests) {
+      const oldWeight = Number(crop.weight_kg);
+      const newWeight = Math.round(oldWeight * mult * 10) / 10;
+      if (newWeight <= oldWeight) continue;
+
+      let wUpd = supabase
+        .from("discord_user_crops")
+        .update({ weight_kg: newWeight })
+        .eq("discord_id", message.author.id);
+
+      if (crop.display_id) {
+        wUpd = wUpd.eq("display_id", crop.display_id);
+      } else {
+        wUpd = wUpd
+          .eq("item_code", crop.item_code)
+          .eq("weight_kg", oldWeight);
+      }
+
+      const { error: wErr } = await wUpd;
+      if (!wErr) {
+        crop.weight_kg = newWeight;
+      }
+    }
   }
 
   // Lưu mutations từ ô ruộng sang dòng nông sản trong discord_user_crops và làm trống mutations trên ô ruộng
@@ -318,5 +355,15 @@ export async function execute(message: Message): Promise<void> {
           .join(", ")}**.`
       : "";
 
-  await sendChunkedHarvest(message, header, rewardLines, lockedNote);
+  const weightBuffNote =
+    weightBonusPct > 0
+      ? `\n⚖️ Đã áp dụng buff ruộng: **+${weightBonusPct}% kg** thu hoạch!`
+      : "";
+
+  await sendChunkedHarvest(
+    message,
+    header,
+    rewardLines,
+    `${weightBuffNote}${lockedNote}`
+  );
 }
