@@ -12,6 +12,7 @@ import {
   type SeedEffectStackMode,
 } from "./seedEffects.js";
 import { getShopSnapshot } from "./shopPricing.js";
+import { forceRestockNow, getRestockSnapshot } from "./shopRestock.js";
 import { attachWebAppWebSocket, handleWebAppRequest } from "./webApp.js";
 
 function escapeHtml(text: string): string {
@@ -607,6 +608,24 @@ export function startAdminAndHealthServer(): void {
 
           const shopBuyEnabled = form.get("shop_buy_enabled") === "on";
           const shopSellEnabled = form.get("shop_sell_enabled") === "on";
+          const restockMinQty = Math.max(
+            1,
+            Number.parseInt(form.get("restock_min_qty") ?? "3", 10) || 3
+          );
+          const restockMaxQty = Math.max(
+            restockMinQty,
+            Number.parseInt(form.get("restock_max_qty") ?? String(restockMinQty), 10) ||
+              restockMinQty
+          );
+          const maxBuyPerUser = Math.max(
+            0,
+            Number.parseInt(form.get("max_buy_per_user") ?? "0", 10) || 0
+          );
+          const restockWeight = Math.max(
+            0,
+            Number.parseInt(form.get("restock_weight") ?? "100", 10) || 0
+          );
+          const alwaysInStock = form.get("always_in_stock") === "on";
 
           if (!code) {
             res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" });
@@ -616,17 +635,34 @@ export function startAdminAndHealthServer(): void {
             return;
           }
 
-          const { error } = await supabase
+          const baseUpdatePayload = {
+            base_price: baseBuyPrice,
+            base_sell_price: baseSellPrice,
+            shop_buy_enabled: shopBuyEnabled,
+            shop_sell_enabled: shopSellEnabled,
+            shop_enabled: shopBuyEnabled || shopSellEnabled,
+            updated_at: new Date().toISOString(),
+          };
+
+          let { error } = await supabase
             .from("discord_items")
             .update({
-              base_price: baseBuyPrice,
-              base_sell_price: baseSellPrice,
-              shop_buy_enabled: shopBuyEnabled,
-              shop_sell_enabled: shopSellEnabled,
-              shop_enabled: shopBuyEnabled || shopSellEnabled,
-              updated_at: new Date().toISOString(),
+              ...baseUpdatePayload,
+              restock_min_qty: restockMinQty,
+              restock_max_qty: restockMaxQty,
+              max_buy_per_user: maxBuyPerUser,
+              restock_weight: restockWeight,
+              always_in_stock: alwaysInStock,
             })
             .eq("code", code);
+
+          if (error) {
+            const retry = await supabase
+              .from("discord_items")
+              .update(baseUpdatePayload)
+              .eq("code", code);
+            error = retry.error;
+          }
 
           if (error) {
             res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
@@ -646,6 +682,97 @@ export function startAdminAndHealthServer(): void {
           console.error("Lỗi lưu base price:", err);
           res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
           res.end("Lỗi máy chủ khi lưu giá shop.");
+        }
+        return;
+      }
+
+      // 4B. Lưu cấu hình Restock / Out-of-Stock (Tab 3)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/save-restock-config"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          const restockEnabled = form.get("restock_enabled") === "on";
+          const restockIntervalSeconds = Math.max(
+            10,
+            Number.parseInt(form.get("restock_interval_seconds") ?? "300", 10) ||
+              300
+          );
+          const restockSeedCount = Math.max(
+            0,
+            Number.parseInt(form.get("restock_seed_count") ?? "4", 10) || 0
+          );
+
+          const { error } = await supabase
+            .from("discord_shop_config")
+            .upsert(
+              {
+                id: 1,
+                restock_enabled: restockEnabled,
+                restock_interval_seconds: restockIntervalSeconds,
+                restock_seed_count: restockSeedCount,
+                updated_at: new Date().toISOString(),
+              },
+              { onConflict: "id" }
+            );
+
+          if (error) {
+            res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              `<h3>Lỗi lưu cấu hình Restock: ${escapeHtml(error.message)}</h3>`
+            );
+            return;
+          }
+
+          const msg = "Đã lưu cấu hình Restock Shop!";
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=shop&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi lưu restock config:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi lưu cấu hình Restock.");
+        }
+        return;
+      }
+
+      // 4C. Ép Restock ngay lập tức (Tab 3)
+      if (
+        req.method === "POST" &&
+        reqUrl.pathname === "/admin/force-restock"
+      ) {
+        try {
+          const form = await readFormBody(req);
+          const password = form.get("password") ?? "";
+          if (!checkPassword(password)) {
+            res.writeHead(401, { "Content-Type": "text/html; charset=utf-8" });
+            res.end(
+              "<h3>Sai mật khẩu quản trị! <a href='/admin'>Quay lại</a></h3>"
+            );
+            return;
+          }
+
+          await forceRestockNow();
+          const msg = "Đã ép Restock đợt hàng mới thành công!";
+          res.writeHead(302, {
+            Location: `/admin?pw=${encodeURIComponent(password)}&tab=shop&saved=1&msg=${encodeURIComponent(msg)}`,
+          });
+          res.end();
+        } catch (err) {
+          console.error("Lỗi ép restock:", err);
+          res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+          res.end("Lỗi máy chủ khi ép restock.");
         }
         return;
       }
@@ -2153,12 +2280,11 @@ export function startAdminAndHealthServer(): void {
           { data: mutationsData },
           { data: weatherMutationsData },
           allSeedEffects,
+          restockSnapshot,
         ] = await Promise.all([
           supabase
             .from("discord_items")
-            .select(
-              "code, name, rarity, drop_rate, base_kg, description, is_active, base_price, base_sell_price, shop_buy_enabled, shop_sell_enabled"
-            )
+            .select("*")
             .order("drop_rate", { ascending: false }),
           supabase
             .from("discord_crop_recipes")
@@ -2198,6 +2324,7 @@ export function startAdminAndHealthServer(): void {
             .select("*")
             .order("weather_code", { ascending: true }),
           getAllSeedEffectsRaw(),
+          getRestockSnapshot(),
         ]);
 
         const items = [...(itemsData ?? [])].sort((a, b) =>
@@ -2331,13 +2458,28 @@ export function startAdminAndHealthServer(): void {
               ? `${live.canBuy ? "Mua " + live.buyPrice : "Tắt mua"} / ${live.canSell ? "Bán " + live.sellPrice + kgSuffix : "Tắt bán"}${deltaText}`
               : "Chưa mở giao dịch";
 
+            const minQty = Math.max(1, Number(item.restock_min_qty ?? 3));
+            const maxQty = Math.max(minQty, Number(item.restock_max_qty ?? 8));
+            const maxBuy = Math.max(0, Number(item.max_buy_per_user ?? 0));
+            const rWeight = Math.max(0, Number(item.restock_weight ?? 100));
+            const alwaysStock = Boolean(item.always_in_stock);
+            const rSt = restockSnapshot.itemStatusMap.get(item.code);
+            const stockInfo = !restockSnapshot.config.restockEnabled
+              ? "Tắt Restock"
+              : alwaysStock
+                ? "♾️ Luôn có hàng"
+                : rSt?.isStocked
+                  ? `✅ Đang bán (${rSt.stockedQty} hạt)`
+                  : "❌ Out of Stock";
+
             return [
               "<tr>",
-              `  <td><strong>${escapeHtml(item.name)}</strong> <code>${escapeHtml(item.code)}</code></td>`,
+              `  <td><code>${escapeHtml(item.code)}</code></td>`,
+              `  <td><strong>${escapeHtml(item.name)}</strong></td>`,
               `  <td><strong>${baseBuy}</strong></td>`,
               `  <td><strong>${baseSell}${kgSuffix}</strong></td>`,
               `  <td>${escapeHtml(statusText)}</td>`,
-              `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(liveText)}</td>`,
+              `  <td style="color:#94a3b8;font-size:13px">${escapeHtml(liveText)}<br>${stockInfo} • Nhập ${minQty}–${maxQty}${maxBuy > 0 ? ` • Max ${maxBuy}/ng` : ""} • W:${rWeight}</td>`,
               "  <td>",
               '    <button type="button" class="btn-edit"',
               `      data-code="${escapeHtml(item.code)}"`,
@@ -2346,6 +2488,11 @@ export function startAdminAndHealthServer(): void {
               `      data-sell="${baseSell}"`,
               `      data-buyon="${buyOn ? "1" : "0"}"`,
               `      data-sellon="${sellOn ? "1" : "0"}"`,
+              `      data-rmin="${minQty}"`,
+              `      data-rmax="${maxQty}"`,
+              `      data-rmaxbuy="${maxBuy}"`,
+              `      data-rweight="${rWeight}"`,
+              `      data-ralways="${alwaysStock ? "1" : "0"}"`,
               '      onclick="editBasePrice(this)">Sửa giá</button>',
               "  </td>",
               "</tr>",
@@ -2978,6 +3125,11 @@ export function startAdminAndHealthServer(): void {
           "  document.getElementById('p-sell').value = btn.dataset.sell || '0';",
           "  document.getElementById('p-buy-on').checked = btn.dataset.buyon === '1';",
           "  document.getElementById('p-sell-on').checked = btn.dataset.sellon === '1';",
+          "  document.getElementById('p-rmin').value = btn.dataset.rmin || '3';",
+          "  document.getElementById('p-rmax').value = btn.dataset.rmax || '8';",
+          "  document.getElementById('p-rmaxbuy').value = btn.dataset.rmaxbuy || '0';",
+          "  document.getElementById('p-rweight').value = btn.dataset.rweight || '100';",
+          "  document.getElementById('p-ralways').checked = btn.dataset.ralways === '1';",
           "  document.getElementById('price-form-title').textContent = 'Cấu hình Shop cho: ' + (btn.dataset.name || btn.dataset.code);",
           "  document.getElementById('price-form').scrollIntoView({ behavior: 'smooth' });",
           "}",
@@ -3141,22 +3293,41 @@ export function startAdminAndHealthServer(): void {
           "        </div>",
           '        <button type="submit" class="btn-submit" style="background:#10b981;color:#fff">Lưu cấu hình biến động</button>',
           "      </form>",
+          '      <form class="card" method="POST" action="/admin/save-restock-config">',
+          '        <h3 style="margin-top:0">Cấu hình Restock &amp; Out of Stock (Hạt giống)</h3>',
+          `        <p style="margin:0 0 12px;color:#94a3b8;font-size:13px">Trạng thái: <strong>${restockSnapshot.config.restockEnabled ? "Đang bật" : "Đang tắt"}</strong> • Đợt mới sau: <strong>${restockSnapshot.secondsUntilNextRestock}s</strong> (không áp dụng cho Túi Hạt Gacha)</p>`,
+          `        <input type="hidden" name="password" value="${pwAttr}" />`,
+          '        <div class="grid">',
+          `          <div><label>Thời gian nhập hàng (giây)</label><input type="number" name="restock_interval_seconds" min="10" value="${restockSnapshot.config.restockIntervalSeconds}" required /></div>`,
+          `          <div><label>Số loại hạt random mỗi đợt</label><input type="number" name="restock_seed_count" min="0" value="${restockSnapshot.config.restockSeedCount}" required /></div>`,
+          `          <div style="display:flex;align-items:flex-end;padding-bottom:8px"><label class="inline-check" style="margin:0"><input type="checkbox" name="restock_enabled" ${restockSnapshot.config.restockEnabled ? "checked" : ""} /> Bật Out of Stock</label></div>`,
+          "        </div>",
+          '        <div style="display:flex;gap:10px;flex-wrap:wrap">',
+          '          <button type="submit" class="btn-submit">Lưu cấu hình Restock</button>',
+          '          <button type="submit" formaction="/admin/force-restock" class="btn-submit" style="background:#0284c7;color:#fff">🔄 Restock ngay</button>',
+          "        </div>",
+          "      </form>",
           '      <form id="price-form" class="card" method="POST" action="/admin/save-base-price">',
-          '        <h3 id="price-form-title" style="margin-top:0">Thiết lập giá gốc Mua/Bán &amp; Bật/Tắt riêng</h3>',
+          '        <h3 id="price-form-title" style="margin-top:0">Thiết lập giá gốc Mua/Bán &amp; Restock từng vật phẩm</h3>',
           `        <input type="hidden" name="password" value="${pwAttr}" />`,
           '        <div class="grid">',
           `          <div><label>Chọn vật phẩm</label><select id="p-code" name="item_code" required>${itemOptionsHtml}</select></div>`,
           '          <div><label>Giá gốc Mua (điểm)</label><input type="number" id="p-buy" name="base_buy_price" min="0" value="0" oninput="autoFillSellPrice()" required /></div>',
           '          <div><label>Giá gốc Bán (ứng với mức kg cơ bản)</label><input type="number" id="p-sell" name="base_sell_price" min="0" value="0" required /></div>',
+          '          <div><label>SL nhập tối thiểu / đợt</label><input type="number" id="p-rmin" name="restock_min_qty" min="1" value="3" /></div>',
+          '          <div><label>SL nhập tối đa / đợt</label><input type="number" id="p-rmax" name="restock_max_qty" min="1" value="8" /></div>',
+          '          <div><label>SL tối đa được mua / người (0 = theo SL nhập)</label><input type="number" id="p-rmaxbuy" name="max_buy_per_user" min="0" value="0" /></div>',
+          '          <div><label>Trọng số xuất hiện khi random</label><input type="number" id="p-rweight" name="restock_weight" min="0" value="100" /></div>',
           "        </div>",
           '        <div style="margin-top:12px;display:flex;gap:18px;flex-wrap:wrap">',
           '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="p-buy-on" name="shop_buy_enabled" checked style="width:auto" /> Cho phép Mua trong Shop</label>',
           '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="p-sell-on" name="shop_sell_enabled" checked style="width:auto" /> Cho phép Bán trong Shop</label>',
+          '          <label style="display:inline-flex;align-items:center;gap:8px;cursor:pointer"><input type="checkbox" id="p-ralways" name="always_in_stock" style="width:auto" /> Luôn có hàng (tắt Out of Stock cho hạt này)</label>',
           "        </div>",
           '        <button type="submit" class="btn-submit">Lưu thiết lập Shop</button>',
           "      </form>",
-          '      <div class="card"><h3 style="margin-top:0">Bảng giá gốc &amp; trạng thái Mua/Bán</h3><div style="overflow-x:auto"><table><thead><tr><th>Vật phẩm</th><th>Giá gốc Mua</th><th>Giá gốc Bán</th><th>Trạng thái</th><th>Giá chu kỳ hiện tại</th><th>Thao tác</th></tr></thead><tbody>',
-          shopPriceRowsHtml || '<tr><td colspan="6" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
+          '      <div class="card"><h3 style="margin-top:0">Bảng giá gốc &amp; trạng thái Restock</h3><div style="overflow-x:auto"><table><thead><tr><th>Mã</th><th>Tên</th><th>Giá gốc Mua</th><th>Giá gốc Bán</th><th>Trạng thái</th><th>Chu kỳ &amp; Restock hiện tại</th><th>Thao tác</th></tr></thead><tbody>',
+          shopPriceRowsHtml || '<tr><td colspan="7" style="color:#94a3b8">Chưa có vật phẩm nào.</td></tr>',
           "      </tbody></table></div></div>",
           "    </div>",
           `    <div id="panel-import" class="tab-panel ${activeTab === "import" ? "active" : ""}">`,

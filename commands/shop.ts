@@ -15,6 +15,11 @@ import {
   getMutationMap,
 } from "../mutations.js";
 import { getShopSnapshot } from "../shopPricing.js";
+import {
+  getRestockSnapshot,
+  recordUserRestockPurchase,
+  type RestockSnapshot,
+} from "../shopRestock.js";
 import { getUserActiveSeedEffects } from "../seedEffects.js";
 import { supabase } from "../supabase.js";
 
@@ -664,9 +669,11 @@ async function buyItemForUser(
 }> {
   const safeQty = Math.max(1, Math.min(999, Math.floor(qty)));
 
-  const [snapshot, itemDef] = await Promise.all([
+  const [snapshot, itemDef, restockSnap, packSet] = await Promise.all([
     getShopSnapshot(),
     getFullItemByCode(itemCode),
+    getRestockSnapshot(discordId),
+    getGachaPackCodeSet(),
   ]);
   const snapItem = snapshot.items.find((i) => i.code === itemCode);
 
@@ -686,6 +693,34 @@ async function buyItemForUser(
       ok: false,
       message: `${formatItemName(itemDef.name, itemDef.rarity)} hiện không mở bán trong cửa hàng.`,
     };
+  }
+
+  // Kiểm tra Out of Stock & giới hạn mua trong chu kỳ restock (không áp dụng cho Túi Hạt)
+  const isPack = packSet.has(itemCode);
+  let activeCycleKey: string | null = null;
+  if (restockSnap.config.restockEnabled && !isPack) {
+    const st = restockSnap.itemStatusMap.get(itemCode);
+    if (!st || !st.isStocked) {
+      return {
+        ok: false,
+        message: `❌ ${formatItemName(itemDef.name, itemDef.rarity)} hiện **Out of Stock** (không nhập hàng trong đợt này). Chờ đợt nhập hàng sau **${formatSeconds(restockSnap.secondsUntilNextRestock)}** nhé!`,
+      };
+    }
+    if (st.remainingForUser !== null) {
+      if (st.remainingForUser <= 0) {
+        return {
+          ok: false,
+          message: `❌ Bạn đã mua hết giới hạn ${formatItemName(itemDef.name, itemDef.rarity)} (**${st.userBought}/${st.userLimit}**) trong đợt này! Chờ đợt nhập hàng sau **${formatSeconds(restockSnap.secondsUntilNextRestock)}**.`,
+        };
+      }
+      if (safeQty > st.remainingForUser) {
+        return {
+          ok: false,
+          message: `❌ Bạn chỉ còn có thể mua tối đa **x${st.remainingForUser}** ${formatItemName(itemDef.name, itemDef.rarity)} trong đợt nhập hàng này!`,
+        };
+      }
+    }
+    activeCycleKey = restockSnap.cycleKey;
   }
 
   const totalCost = unitPrice * safeQty;
@@ -737,8 +772,11 @@ async function buyItemForUser(
     }
   }
 
-  const packSet = await getGachaPackCodeSet();
-  const extraHint = packSet.has(itemCode)
+  if (activeCycleKey) {
+    await recordUserRestockPurchase(discordId, activeCycleKey, itemCode, safeQty);
+  }
+
+  const extraHint = isPack
     ? `\nGõ \`!open ${itemCode} ${safeQty}\` để mở túi ngay nhé!`
     : "";
 
@@ -1166,6 +1204,7 @@ function buildShopRender(params: {
   page: number;
   userPoints: number;
   cycleSeconds: number;
+  restockSnap?: RestockSnapshot;
   messageId: string;
   botAvatarUrl?: string;
 }) {
@@ -1181,11 +1220,15 @@ function buildShopRender(params: {
     ? `Lọc: **${FILTER_LABELS[params.mode]}** • Từ khóa: \`${params.keyword}\``
     : `Bộ lọc: **${FILTER_LABELS[params.mode]}**`;
 
+  const restockLine = params.restockSnap?.config.restockEnabled
+    ? ` • 🔄 Nhập hàng sau: **${formatSeconds(params.restockSnap.secondsUntilNextRestock)}**`
+    : "";
+
   const embed = new EmbedBuilder()
     .setColor(0x10b981)
     .setTitle("🏪 Cửa Hàng Hoạ Đồ — Nông Sản & Hạt Giống")
     .setDescription(
-      `Điểm hiện có: **${params.userPoints}** điểm • Chu kỳ đổi giá: **${formatSeconds(params.cycleSeconds)}**\n` +
+      `Điểm hiện có: **${params.userPoints}** điểm • Chu kỳ đổi giá: **${formatSeconds(params.cycleSeconds)}**${restockLine}\n` +
         `${filterBadge} (${filtered.length} mặt hàng)\n` +
         `*Muốn mua Túi Hạt Gacha? Gõ \`!shop tui\` hoặc chọn ở menu lọc bên dưới.*`
     )
@@ -1212,8 +1255,23 @@ function buildShopRender(params: {
             : "";
 
       const kgTag = item.baseKg > 0 ? ` / ${item.baseKg}kg` : "";
+      let stockTag = "";
+      if (item.canBuy && params.restockSnap?.config.restockEnabled) {
+        const st = params.restockSnap.itemStatusMap.get(item.code);
+        if (!st || !st.isStocked) {
+          stockTag = " • ❌ **Out of Stock**";
+        } else if (st.remainingForUser !== null) {
+          stockTag =
+            st.remainingForUser > 0
+              ? ` • 📦 Còn: **${st.remainingForUser}/${st.userLimit}**`
+              : ` • ❌ **Hết hàng (0/${st.userLimit})**`;
+        } else {
+          stockTag = " • ♾️ *Luôn có hàng*";
+        }
+      }
+
       const buyText = item.canBuy
-        ? `Mua: **${item.buyPrice}**đ`
+        ? `Mua: **${item.buyPrice}**đ${stockTag}`
         : "Mua: *Đóng*";
       const sellText = item.canSell
         ? `Bán: **${item.sellPrice}**đ${kgTag}`
@@ -1282,7 +1340,14 @@ function buildShopRender(params: {
     new ActionRowBuilder<StringSelectMenuBuilder>().addComponents(filterMenu)
   );
 
-  const buyableOnPage = pageItems.filter((i) => i.canBuy);
+  const buyableOnPage = pageItems.filter((i) => {
+    if (!i.canBuy) return false;
+    if (!params.restockSnap?.config.restockEnabled) return true;
+    const st = params.restockSnap.itemStatusMap.get(i.code);
+    if (!st || !st.isStocked) return false;
+    if (st.remainingForUser !== null && st.remainingForUser <= 0) return false;
+    return true;
+  });
   if (buyableOnPage.length > 0) {
     const quickBuyMenu = new StringSelectMenuBuilder()
       .setCustomId(`shop_qbuy_${params.messageId}`)
@@ -1378,13 +1443,16 @@ export async function execute(message: Message): Promise<void> {
     currentKeyword = rawArgs;
   }
 
-  const [{ entries, cycleSeconds }, initialPoints] = await Promise.all([
-    loadRegularShopEntries(),
-    getUserPoints(message.author.id),
-  ]);
+  const [{ entries, cycleSeconds }, initialPoints, initialRestock] =
+    await Promise.all([
+      loadRegularShopEntries(),
+      getUserPoints(message.author.id),
+      getRestockSnapshot(message.author.id),
+    ]);
 
   let currentPage = 0;
   let userPoints = initialPoints;
+  let restockSnap = initialRestock;
 
   const initialView = buildShopRender({
     entries,
@@ -1393,6 +1461,7 @@ export async function execute(message: Message): Promise<void> {
     page: currentPage,
     userPoints,
     cycleSeconds,
+    restockSnap,
     messageId: message.id,
     botAvatarUrl: message.client.user?.displayAvatarURL(),
   });
@@ -1443,6 +1512,7 @@ export async function execute(message: Message): Promise<void> {
         page: currentPage,
         userPoints,
         cycleSeconds,
+        restockSnap,
         messageId: message.id,
         botAvatarUrl: message.client.user?.displayAvatarURL(),
       });
@@ -1473,6 +1543,7 @@ export async function execute(message: Message): Promise<void> {
       if (buyRes.remainingPoints !== undefined) {
         userPoints = buyRes.remainingPoints;
       }
+      restockSnap = await getRestockSnapshot(message.author.id);
 
       const updated = buildShopRender({
         entries,
@@ -1481,6 +1552,7 @@ export async function execute(message: Message): Promise<void> {
         page: currentPage,
         userPoints,
         cycleSeconds,
+        restockSnap,
         messageId: message.id,
         botAvatarUrl: message.client.user?.displayAvatarURL(),
       });
@@ -1507,6 +1579,7 @@ export async function execute(message: Message): Promise<void> {
         page: currentPage,
         userPoints,
         cycleSeconds,
+        restockSnap,
         messageId: message.id,
         botAvatarUrl: message.client.user?.displayAvatarURL(),
       });
