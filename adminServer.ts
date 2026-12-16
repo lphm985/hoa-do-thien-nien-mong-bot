@@ -140,6 +140,7 @@ export function startAdminAndHealthServer(): void {
   const port = process.env.PORT || 3000;
 
   const server = http.createServer(async (req, res) => {
+    try {
       if (await handleWebAppRequest(req, res)) return;
 
       const reqUrl = new URL(
@@ -3231,7 +3232,15 @@ export function startAdminAndHealthServer(): void {
 
       res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
       res.end("Not Found");
-    });
+    } catch (err) {
+      console.error("[HTTP SERVER ERROR]", err);
+      if (!res.headersSent) {
+        res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" });
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      res.end(`<h3>Lỗi máy chủ: ${escapeHtml(msg)}</h3>`);
+    }
+  });
 
   attachWebAppWebSocket(server);
   server.listen(port, () => {
